@@ -91,6 +91,11 @@ systemd 常驻自启 → 放行本机防火墙 UDP 端口 → 打印 PSK 与客�
 
 ### 客户端（Windows / Linux / macOS）
 
+**后台常驻与自愈**：隧道由看门狗（计划任务 `XuWatchdog`）无窗口后台运行，
+每 30s 巡检，进程崩溃/被误杀自动拉起，登录 Windows 自动启动——没有窗口可误关。
+日志在 `logs\client-*.log`。手动启动看门狗：双击 `xu-start-hidden.vbs`。
+停止全部隧道：任务计划程序停用 XuWatchdog 并结束 xu.exe 进程。
+
 **Windows 添加新服务器节点**：双击 `xu-add.bat`，按提示粘贴服务器安装输出的
 三项信息（节点名 / server 地址 / PSK）——自动生成客户端配置、分配本地端口、
 启动隧道、把新节点加进 FlClash 配置的策略组。以后每加一台服务器就是双击一次。

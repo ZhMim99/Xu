@@ -79,9 +79,10 @@ if not exist "%APP_DIR%\configs" mkdir "%APP_DIR%\configs" >nul 2>&1
 )
 echo [1/3] 已生成 configs\client-%NAME%.yaml
 
-rem ---------- 启动隧道 ----------
+rem ---------- 启动隧道（后台看门狗纳管，无窗口，崩溃自愈） ----------
 echo [2/3] 启动隧道...
-start "xu-%NAME%" /min "%APP_DIR%\%EXE_NAME%" client -c "%APP_DIR%\configs\client-%NAME%.yaml"
+schtasks /Create /TN "XuWatchdog" /TR "wscript.exe //B \"%APP_DIR%\xu-start-hidden.vbs\"" /SC ONLOGON /RL LIMITED /F >nul 2>&1
+schtasks /Run /TN "XuWatchdog" >nul 2>&1
 rem 等待并验证端口
 set "UP=0"
 for /l %%I in (1,1,10) do (
@@ -93,7 +94,7 @@ for /l %%I in (1,1,10) do (
 )
 if "!UP!"=="0" (
     echo [警告] 端口 %PORT% 未监听，请检查 server 地址/PSK 是否正确、服务器防火墙是否放行 UDP。
-    echo        查看该节点窗口 xu-%NAME% 的报错信息。
+    echo        查看日志 logs\client-%NAME%.log 的报错信息。
 )
 
 rem ---------- 刷新 FlClash 配置 ----------
@@ -111,7 +112,7 @@ if exist "%APP_DIR%\scripts\gen-flclash.ps1" (
 
 echo.
 echo ==== 完成 ====
-echo 隧道: 127.0.0.1:%PORT%（窗口 xu-%NAME%，关闭即停止该隧道）
+echo 隧道: 127.0.0.1:%PORT%（后台运行无窗口，崩溃 30 秒内自愈，开机自启）
 echo FlClash: 配置页重新导入 configs\flclash-xu.yaml，代理组选 xu-%NAME%
 echo 验证: curl -x socks5h://127.0.0.1:%PORT% https://api64.ipify.org 应返回服务器 IP
 goto :end

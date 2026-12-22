@@ -197,18 +197,20 @@ if errorlevel 1 (
     echo   FlClash 配置已生成/刷新：configs\flclash-xu.yaml
 )
 
-echo [6/6] 启动客户端...
+echo [6/6] 启动客户端（后台看门狗，无窗口，崩溃自愈）...
 set "START_COUNT=0"
 for %%F in ("%APP_DIR%\configs\client-*.yaml") do (
     %SystemRoot%\System32\findstr.exe /I /C:"CHANGE_ME" "%%~fF" >nul 2>&1
     if errorlevel 1 (
-        start "xu-%%~nF" /min "%APP_DIR%\%EXE_NAME%" client -c "%%~fF"
         set /a START_COUNT+=1
-        echo   已启动：%%~nxF
+        echo   纳管：%%~nxF
     ) else (
         echo   [跳过] %%~nxF 含 CHANGE_ME 占位符，请先填写 server/psk
     )
 )
+rem 注册开机自启计划任务并立即启动看门狗（幂等）
+schtasks /Create /TN "XuWatchdog" /TR "wscript.exe //B \"%APP_DIR%\xu-start-hidden.vbs\"" /SC ONLOGON /RL LIMITED /F >nul 2>&1
+schtasks /Run /TN "XuWatchdog" >nul 2>&1
 if "!START_COUNT!"=="0" (
     echo [错误] 没有可启动的配置（均含占位符）。
     set "RC=1"

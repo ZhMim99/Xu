@@ -58,12 +58,16 @@ foreach ($e in $newNodes) {
     if ($text -match [regex]::Escape("name: $($e.Key)")) { continue }
     $block = "- name: $($e.Key)`n  type: socks5`n  server: 127.0.0.1`n  port: $($e.Value)`n  udp: false`n"
     $text = $text -replace '(?m)^proxies:\s*\r?\n', "proxies:`n$block"
-    # 注入到“节点选择”组首位（缩进跟随该组现有成员行，兼容任意 YAML 缩进风格）
+    # 注入到“节点选择”组末尾（缩进跟随该组现有成员行；组结束=下一列表项/下一键）
     $grpMatch = [regex]::Match($text, "(?s)- name: 节点选择\r?\n.*?\s*proxies:\r?\n([ \t]*)- ")
     if ($grpMatch.Success) {
         $indent = $grpMatch.Groups[1].Value
-        $pattern = "(?s)(- name: 节点选择\r?\n(?:.*?\r?\n)*?\s*proxies:\r?\n)"
-        $text = [regex]::Replace($text, $pattern, "`${1}$indent- $($e.Key)`n")
+        # 匹配整个节点选择组的 proxies 成员块（连续同缩进 "- " 行）
+        $pattern = "(?s)(- name: 节点选择\r?\n(?:.*?\r?\n)*?\s*proxies:\r?\n(?:$indent- [^\r\n]*\r?\n)+)"
+        $m = [regex]::Match($text, $pattern)
+        if ($m.Success -and $m.Value -notmatch [regex]::Escape("- $($e.Key)")) {
+            $text = $text.Substring(0, $m.Index) + $m.Value + "$indent- $($e.Key)`n" + $text.Substring($m.Index + $m.Length)
+        }
     }
 }
 
