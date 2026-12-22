@@ -58,8 +58,13 @@ foreach ($e in $newNodes) {
     if ($text -match [regex]::Escape("name: $($e.Key)")) { continue }
     $block = "- name: $($e.Key)`n  type: socks5`n  server: 127.0.0.1`n  port: $($e.Value)`n  udp: false`n"
     $text = $text -replace '(?m)^proxies:\s*\r?\n', "proxies:`n$block"
-    # 注入到“节点选择”组首位
-    $text = [regex]::Replace($text, "(?s)(- name: 节点选择\r?\n(?:.*?\r?\n)*?\s*proxies:\r?\n)", "`${1}      - $($e.Key)`n")
+    # 注入到“节点选择”组首位（缩进跟随该组现有成员行，兼容任意 YAML 缩进风格）
+    $grpMatch = [regex]::Match($text, "(?s)- name: 节点选择\r?\n.*?\s*proxies:\r?\n([ \t]*)- ")
+    if ($grpMatch.Success) {
+        $indent = $grpMatch.Groups[1].Value
+        $pattern = "(?s)(- name: 节点选择\r?\n(?:.*?\r?\n)*?\s*proxies:\r?\n)"
+        $text = [regex]::Replace($text, $pattern, "`${1}$indent- $($e.Key)`n")
+    }
 }
 
 # 5) 写出（UTF8 无 BOM）

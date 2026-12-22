@@ -91,6 +91,10 @@ systemd 常驻自启 → 放行本机防火墙 UDP 端口 → 打印 PSK 与客�
 
 ### 客户端（Windows / Linux / macOS）
 
+**Windows 添加新服务器节点**：双击 `xu-add.bat`，按提示粘贴服务器安装输出的
+三项信息（节点名 / server 地址 / PSK）——自动生成客户端配置、分配本地端口、
+启动隧道、把新节点加进 FlClash 配置的策略组。以后每加一台服务器就是双击一次。
+
 **Windows 一键更新/安装**：双击 `xu-update.bat`（或把 Release 的 zip 拖到它上面）——
 自动下载最新 Release → SHA256 校验 → 停旧进程 → 备份 → 替换 → 生成缺失配置 →
 按 `configs\client-*.yaml` 自动生成/刷新 FlClash 配置 → 启动全部隧道；
