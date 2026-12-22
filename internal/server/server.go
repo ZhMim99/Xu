@@ -113,6 +113,7 @@ func (s *Server) handleConn(ctx context.Context, conn *quic.Conn, fec bool) {
 func (s *Server) handleAutoConn(ctx context.Context, conn *quic.Conn, fec bool) {
 	var wg sync.WaitGroup
 	defer wg.Wait()
+	go echoProbes(ctx, conn)
 	for {
 		st, err := conn.AcceptStream(ctx)
 		if err != nil {
@@ -123,6 +124,22 @@ func (s *Server) handleAutoConn(ctx context.Context, conn *quic.Conn, fec bool) 
 			defer wg.Done()
 			s.handleControl(st, conn, fec)
 		}()
+	}
+}
+
+// echoProbes 回显丢包探测，附带累计收到数，供客户端分别计算上下行丢包。
+func echoProbes(ctx context.Context, conn *quic.Conn) {
+	var received uint32
+	for {
+		b, err := conn.ReceiveDatagram(ctx)
+		if err != nil {
+			return
+		}
+		if p, ok := proto.DecodeProbe(b); ok {
+			received++
+			p.Received = received
+			_ = conn.SendDatagram(proto.EncodeProbe(p))
+		}
 	}
 }
 

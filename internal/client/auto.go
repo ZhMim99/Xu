@@ -3,7 +3,8 @@ package client
 import (
 	"context"
 	"log"
-	"math"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/quic-go"
@@ -13,114 +14,113 @@ import (
 
 const (
 	autoSampleEvery = 2 * time.Second
-	autoRiseAfter   = 10 * time.Second
+	autoProbeEvery  = 50 * time.Millisecond
+	autoSamples     = 10 // 滑动窗口 20 秒
 	autoHoldFor     = 2 * time.Minute
-	autoMinPackets  = 40
-	autoMinSent     = 40
-	autoMinLost     = 2
+	autoMinProbes   = 200
+	autoMinLost     = 8
 	autoRiseLoss    = 0.02
 )
 
+// probeCounts 是最新一次回显时刻的累计快照，三个值时间上一致，不受在途包影响。
+type probeCounts struct{ sent, peerGot, echoed uint32 }
+
+type probeTracker struct {
+	mu   sync.Mutex
+	last probeCounts
+}
+
+func (t *probeTracker) add(p proto.Probe) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	// 回显可能乱序。只有服务端累计收到数前进时，才把它计为一条新的回显；
+	// 否则迟到的低序号回显会被误算成下行丢包。
+	if p.Received <= t.last.peerGot {
+		return
+	}
+	t.last.peerGot = p.Received
+	t.last.echoed++
+	// Received 也是服务端确认已发出的下界；Seq 覆盖“已发出但服务端未收到”的包。
+	t.last.sent = max(t.last.sent, p.Seq, p.Received)
+}
+
+func (t *probeTracker) snapshot() probeCounts {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.last
+}
+
+// lossStat 是一个方向上的应收数与丢失数。
+type lossStat struct{ sent, lost uint32 }
+
+func (l lossStat) rate() float64 { return float64(l.lost) / float64(max(l.sent, 1)) }
+func (l lossStat) high() bool {
+	return l.sent >= autoMinProbes && l.lost >= autoMinLost && l.rate() >= autoRiseLoss
+}
+
+func stat(sent, got uint32) lossStat {
+	if got > sent {
+		got = sent
+	}
+	return lossStat{sent, sent - got}
+}
+
+// lossWindow 保存最近 autoSamples+1 个快照。
 type lossWindow struct {
-	sent, lost uint64
-	rtt        time.Duration
-	high       time.Duration
+	snaps      []probeCounts
 	lastSwitch time.Time
 }
 
-type counterDelta struct {
-	sent, lost uint64
-	set        bool
-}
-
-func (d *counterDelta) sample(sent, lost uint64) (uint64, uint64) {
-	ds, dl := sent, lost
-	if d.set && sent >= d.sent {
-		ds = sent - d.sent
-		// QUIC 的 PacketsLost 在迟到包到达后可能下降，不能按单调计数器处理。
-		if lost >= d.lost {
-			dl = lost - d.lost
-		} else {
-			dl = 0
-		}
+// next 返回上下行丢包，以及是否应升级到 UDPFEC。
+func (w *lossWindow) next(now time.Time, c probeCounts) (up, down lossStat, upgrade bool) {
+	w.snaps = append(w.snaps, c)
+	if len(w.snaps) > autoSamples+1 {
+		w.snaps = w.snaps[1:]
 	}
-	d.sent, d.lost, d.set = sent, lost, true
-	return ds, dl
-}
-
-// next 只负责 QUIC→UDPFEC 升级。UDPFEC 下 QUIC 统计的是修复后的丢包，
-// 不能用于判断物理线路恢复，因此不提供自动降级。
-func (w *lossWindow) next(now time.Time, localSent, localLost uint64, localRTT time.Duration, peer proto.Metrics, fec bool) (wantFEC bool, ok bool) {
-	if fec || localSent < autoMinSent || peer.Packets < autoMinPackets || localLost > localSent || peer.Lost > peer.Packets {
-		w.high = 0
-		return fec, false
-	}
-	loss := math.Max(float64(localLost)/float64(localSent), float64(peer.Lost)/float64(peer.Packets))
-	rtt := localRTT
-	if peer.RTTMillis > 0 {
-		rtt = max(rtt, time.Duration(peer.RTTMillis)*time.Millisecond)
-	}
-	w.sent, w.lost, w.rtt = localSent+peer.Packets, localLost+peer.Lost, rtt
-	if loss >= autoRiseLoss && localLost+peer.Lost >= autoMinLost && rtt > 0 {
-		w.high += autoSampleEvery
-	} else {
-		w.high = 0
-	}
-	if now.Sub(w.lastSwitch) < autoHoldFor && !w.lastSwitch.IsZero() {
-		return false, false
-	}
-	if w.high >= autoRiseAfter {
-		return true, true
-	}
-	return false, false
-}
-
-func report(ctx context.Context, conn *quic.Conn, m proto.Metrics) (proto.Metrics, error) {
-	st, err := conn.OpenStreamSync(ctx)
-	if err != nil {
-		return proto.Metrics{}, err
-	}
-	st.SetDeadline(time.Now().Add(5 * time.Second))
-	if err := proto.WriteMetrics(st, m); err != nil {
-		st.Close()
-		return proto.Metrics{}, err
-	}
-	peer, err := proto.ReadMetrics(st)
-	st.Close()
-	return peer, err
-}
-
-func probe(conn *quic.Conn, count int) error {
-	for range count {
-		if err := conn.SendDatagram(make([]byte, 32)); err != nil {
-			return err
-		}
-	}
-	return nil
+	first := w.snaps[0]
+	up = stat(c.sent-first.sent, c.peerGot-first.peerGot)
+	down = stat(c.peerGot-first.peerGot, c.echoed-first.echoed)
+	held := !w.lastSwitch.IsZero() && now.Sub(w.lastSwitch) < autoHoldFor
+	return up, down, !held && (up.high() || down.high())
 }
 
 func (c *Client) monitor(ctx context.Context, initial *quic.Conn, initialFEC bool, seq uint64) {
+	if initialFEC {
+		return // UDPFEC 下看不到修复前丢包；重连回 QUIC 后重新测量。
+	}
 	conn := initial
-	fec := initialFEC
 	var window lossWindow
-	var localDelta, peerDelta counterDelta
+	var tracker probeTracker
+	var seqNo atomic.Uint32
+	began, warned := time.Now(), false
 	ticker := time.NewTicker(autoSampleEvery)
 	defer ticker.Stop()
-	probeTick := time.NewTicker(50 * time.Millisecond)
-	defer probeTick.Stop()
 	var stopProbe context.CancelFunc
 	startProbe := func() {
 		probeCtx, cancel := context.WithCancel(ctx)
 		stopProbe = cancel
 		go func() {
+			t := time.NewTicker(autoProbeEvery)
+			defer t.Stop()
 			for {
 				select {
 				case <-probeCtx.Done():
 					return
 				case <-conn.Context().Done():
 					return
-				case <-probeTick.C:
-					_ = probe(conn, 1)
+				case <-t.C:
+					_ = conn.SendDatagram(proto.EncodeProbe(proto.Probe{Seq: seqNo.Add(1)}))
+				}
+			}
+		}()
+		go func() {
+			for {
+				b, err := conn.ReceiveDatagram(probeCtx)
+				if err != nil {
+					return
+				}
+				if p, ok := proto.DecodeProbe(b); ok {
+					tracker.add(p)
 				}
 			}
 		}()
@@ -139,42 +139,27 @@ func (c *Client) monitor(ctx context.Context, initial *quic.Conn, initialFEC boo
 			return // 重连后的会话重新启动监控
 		case <-ticker.C:
 		}
-		stats := conn.ConnectionStats()
-		local := proto.Metrics{Packets: stats.PacketsSent, Lost: stats.PacketsLost,
-			RTTMillis: uint32(stats.SmoothedRTT / time.Millisecond), FEC: fec}
-		peer, err := report(ctx, conn, local)
-		if err != nil {
+		counts := tracker.snapshot()
+		if counts.sent == 0 {
+			if !warned && time.Since(began) > 15*time.Second {
+				warned = true
+				log.Printf("xu auto: no probe replies (server older than v0.7.2?), staying on quic")
+			}
 			continue
 		}
-		local.Packets, local.Lost = localDelta.sample(local.Packets, local.Lost)
-		peer.Packets, peer.Lost = peerDelta.sample(peer.Packets, peer.Lost)
-		if peer.Packets == 0 {
+		up, down, upgrade := window.next(time.Now(), counts)
+		if !upgrade {
 			continue
 		}
-		// UDPFEC 下 QUIC 看到的是“修复后”的丢包，不能据此判断物理线路已恢复；
-		// 降回 QUIC 会让高丢包线路周期性抖动。FEC 在干净线路会降为 0 修复包，
-		// 因此保持到会话失效，再由重连回到 QUIC 重新测量。
-		if fec {
-			continue
-		}
-		want, ok := window.next(time.Now(), local.Packets, local.Lost,
-			time.Duration(local.RTTMillis)*time.Millisecond, peer, fec)
-		if !ok || want == fec {
-			continue
-		}
-		mode := "quic"
-		if want {
-			mode = "udpfec"
-		}
-		log.Printf("xu auto: measured loss %.2f%%, RTT %s, negotiating %s",
-			100*float64(window.lost)/float64(max(window.sent, 1)), window.rtt, mode)
+		mode, want := "udpfec", true
+		log.Printf("xu auto: loss up %.1f%% down %.1f%%, negotiating %s", 100*up.rate(), 100*down.rate(), mode)
 		// 新会话握手期间停止旧 QUIC 探测，避免两条通道同时占用高丢包线路。
 		stopProbe()
 		next, err := c.negotiate(ctx, conn, want)
 		if err != nil {
 			startProbe()                   // 切换失败后继续测量，保持当前通道。
 			window.lastSwitch = time.Now() // 失败也退避，防止打摆子
-			window.high = 0
+			window.snaps = nil
 			log.Printf("xu auto: switch to %s failed, keeping current transport: %v", mode, err)
 			continue
 		}
@@ -188,9 +173,6 @@ func (c *Client) monitor(ctx context.Context, initial *quic.Conn, initialFEC boo
 		c.conn, c.mode, c.fecCap = next, mode, true
 		seq = c.seq
 		c.mu.Unlock()
-		conn, fec = next, want
-		window.lastSwitch = time.Now()
-		window.high = 0
 		log.Printf("xu auto: transport=%s (old live streams stay connected)", mode)
 		// FEC 会话不再持续探测；失效后的重连会回到 QUIC 并重新启动测量。
 		return

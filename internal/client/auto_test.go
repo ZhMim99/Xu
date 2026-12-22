@@ -16,35 +16,48 @@ import (
 	"xu/internal/transport"
 )
 
-func TestLossWindowUpgradeHysteresis(t *testing.T) {
+func feed(w *lossWindow, upLoss, downLoss float64) (upgraded bool) {
 	start := time.Now()
-	w := lossWindow{lastSwitch: start.Add(-autoHoldFor)}
-	peer := proto.Metrics{Packets: 1000, Lost: 40, RTTMillis: 120}
-	for i := 0; i < 4; i++ {
-		want, ok := w.next(start.Add(time.Duration(i)*autoSampleEvery), 1000, 20, 120*time.Millisecond, peer, false)
-		if ok || want {
-			t.Fatalf("sample %d switched before sustained threshold", i)
+	for i := range 30 {
+		sent := uint32(i * 40)
+		got := uint32(float64(sent) * (1 - upLoss))
+		_, _, ok := w.next(start.Add(time.Duration(i)*autoSampleEvery),
+			probeCounts{sent, got, uint32(float64(got) * (1 - downLoss))})
+		upgraded = upgraded || ok
+	}
+	return upgraded
+}
+
+func TestProbeTrackerReorderedEchoes(t *testing.T) {
+	var tracker probeTracker
+	tracker.add(proto.Probe{Seq: 10, Received: 10})
+	tracker.add(proto.Probe{Seq: 9, Received: 11}) // seq 10 的回显丢失后，seq 9 迟到
+	got := tracker.snapshot()
+	if got != (probeCounts{sent: 11, peerGot: 11, echoed: 2}) {
+		t.Fatalf("snapshot=%+v", got)
+	}
+	tracker.add(proto.Probe{Seq: 8, Received: 11}) // 重复/更旧回显不得增加下行计数
+	if tracker.snapshot() != got {
+		t.Fatalf("stale echo changed snapshot: %+v", tracker.snapshot())
+	}
+	tracker.add(proto.Probe{Seq: 13, Received: 12}) // seq 12 上行丢失
+	got = tracker.snapshot()
+	if got != (probeCounts{sent: 13, peerGot: 12, echoed: 3}) {
+		t.Fatalf("loss snapshot=%+v", got)
+	}
+}
+
+func TestLossWindow(t *testing.T) {
+	for _, c := range []struct {
+		up, down float64
+		want     bool
+	}{{0, 0, false}, {0.005, 0.005, false}, {0.05, 0, true}, {0, 0.05, true}} {
+		if got := feed(&lossWindow{}, c.up, c.down); got != c.want {
+			t.Fatalf("up=%v down=%v: upgrade=%v", c.up, c.down, got)
 		}
 	}
-	want, ok := w.next(start.Add(4*autoSampleEvery), 1000, 20, 120*time.Millisecond, peer, false)
-	if !ok || !want {
-		t.Fatal("2% sustained loss did not request FEC")
-	}
-	// 修复后的 QUIC 丢包不能触发降级。
-	clean := proto.Metrics{Packets: 1000, Lost: 0, RTTMillis: 120}
-	for i := 0; i < 100; i++ {
-		want, ok = w.next(start.Add(time.Duration(i)*autoSampleEvery), 1000, 0, 120*time.Millisecond, clean, true)
-		if ok || !want {
-			t.Fatal("FEC downgraded from repaired QUIC loss")
-		}
-	}
-	// 切换失败后的保持期阻止立即重试。
-	w = lossWindow{lastSwitch: start}
-	for i := 0; i < 10; i++ {
-		want, ok = w.next(start.Add(time.Duration(i)*autoSampleEvery), 1000, 20, 120*time.Millisecond, peer, false)
-		if ok || want {
-			t.Fatal("retry ignored switch hold")
-		}
+	if feed(&lossWindow{lastSwitch: time.Now()}, 0.1, 0.1) {
+		t.Fatal("ignored switch hold")
 	}
 }
 
@@ -270,40 +283,5 @@ func TestAutoLegacyServerStaysQUIC(t *testing.T) {
 	}
 	if _, err := c.connectMode(ctx, "auto", true); err == nil {
 		t.Fatal("legacy server accepted udpfec")
-	}
-}
-
-func TestCounterDeltaLatePacketAndZeroTraffic(t *testing.T) {
-	var d counterDelta
-	sent, lost := d.sample(100, 10)
-	if sent != 100 || lost != 10 {
-		t.Fatalf("first=%d/%d", lost, sent)
-	}
-	for range 4 {
-		d.sample(100, 10)
-	}
-	sent, lost = d.sample(150, 5)
-	if sent != 50 || lost > sent {
-		t.Fatalf("late packet delta=%d/%d", lost, sent)
-	}
-	d.sample(150, 5)
-	sent, lost = d.sample(150, 5)
-	if sent != 0 || lost != 0 {
-		t.Fatalf("zero traffic=%d/%d", lost, sent)
-	}
-}
-
-func TestLossWindowInsufficientAndAsymmetric(t *testing.T) {
-	w := lossWindow{}
-	if _, ok := w.next(time.Now(), 10, 10, time.Second, proto.Metrics{}, false); ok {
-		t.Fatal("insufficient samples must not switch")
-	}
-	w = lossWindow{}
-	for i := 0; i < 5; i++ {
-		_, ok := w.next(time.Now().Add(time.Duration(i)*autoSampleEvery), 1000, 0, 120*time.Millisecond,
-			proto.Metrics{Packets: 1000, Lost: 50, RTTMillis: 120}, false)
-		if i == 4 && !ok {
-			t.Fatal("server-to-client loss alone must trigger FEC")
-		}
 	}
 }
