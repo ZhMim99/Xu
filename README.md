@@ -91,6 +91,14 @@ systemd 常驻自启 → 放行本机防火墙 UDP 端口 → 打印 PSK 与客�
 
 ### 客户端（Windows / Linux / macOS）
 
+**Windows 一键更新/安装**：双击 `xu-update.bat`（或把 Release 的 zip 拖到它上面）——
+自动下载最新 Release → SHA256 校验 → 停旧进程 → 备份 → 替换 → 生成缺失配置 →
+按 `configs\client-*.yaml` 自动生成/刷新 FlClash 配置 → 启动全部隧道；
+已是最新自动跳过替换，启动失败自动回滚旧版。首次使用需在生成的
+`configs\client-default.yaml` 里填 server/psk。
+
+手动方式：
+
 ```bash
 cp configs/client.example.yaml configs/client.yaml
 # 编辑: server 填服务器地址, psk 填部署输出的密钥
