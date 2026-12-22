@@ -22,6 +22,8 @@
 # 升级: 重跑 install 即自动升级到最新 Release（保留 PSK/端口/cc，客户端无需改动）
 # ============================================================================
 set -euo pipefail
+# 任何未捕获错误都打印出错行号，绝不静默退出
+trap 'echo -e "\033[31m[xu] 脚本第 ${LINENO} 行执行失败（命令退出码 $?），请把本行反馈给开发者\033[0m" >&2' ERR
 
 REPO="ZhMim99/Xu"
 PORT="${XU_PORT:-4433}"
@@ -174,18 +176,24 @@ if [[ $ok -eq 0 ]]; then
 fi
 info "下载完成 ($(du -h "$TMP/$ZIP" | cut -f1))"
 
-# sha256 校验（尽力而为：校验文件下载失败不阻断）
-if fetch "https://github.com/${REPO}/releases/download/${VER}/SHA256SUMS.txt" "$TMP/sums.txt" 2>/dev/null \
-   || fetch "${MIRRORS[0]%$ZIP}SHA256SUMS.txt" "$TMP/sums.txt" 2>/dev/null; then
-  expect=$(grep " ${ZIP}\$" "$TMP/sums.txt" | awk '{print $1}')
+# sha256 校验（尽力而为：校验文件下载失败/无记录均不阻断）
+info "校验 SHA256..."
+if fetch "https://github.com/${REPO}/releases/download/${VER}/SHA256SUMS.txt" "$TMP/sums.txt" \
+   || fetch "${MIRRORS[0]%$ZIP}SHA256SUMS.txt" "$TMP/sums.txt"; then
+  expect=$(grep " ${ZIP}\$" "$TMP/sums.txt" | awk '{print $1}' || true)
   actual=$(sha256sum "$TMP/$ZIP" | awk '{print $1}')
   if [[ -n "$expect" ]]; then
     [[ "$expect" == "$actual" ]] || die "SHA256 校验失败！expect=$expect actual=$actual"
     info "SHA256 校验通过"
+  else
+    warn "校验文件中无本包记录，跳过校验"
   fi
+else
+  warn "SHA256SUMS.txt 下载失败，跳过校验"
 fi
 
-unzip -q -o "$TMP/$ZIP" -d "$TMP/pkg"
+info "解压..."
+unzip -q -o "$TMP/$ZIP" -d "$TMP/pkg" || die "解压失败（安装包可能损坏），请重跑"
 BIN="$TMP/pkg/xu-linux-${ARCH}"
 [[ -f "$BIN" ]] || die "包内缺少二进制"
 
@@ -202,10 +210,10 @@ if [[ -n "$OLD_VER" ]]; then
   # 升级保留现有 PSK 与 cc/端口配置（除非显式传参覆盖）
   if [[ -f /etc/xu/server.yaml ]]; then
     cp /etc/xu/server.yaml "/etc/xu/server.yaml.bak.$(date +%s)"
-    [[ -z "${XU_PSK:-}" ]] && PSK="$(grep '^psk:' /etc/xu/server.yaml | head -1 | sed 's/^psk: *"\(.*\)"/\1/')"
-    [[ -z "${XU_CC:-}" ]] && CC="$(grep '^cc:' /etc/xu/server.yaml | head -1 | awk '{print $2}')" && CC="${CC:-auto}"
-    [[ -z "${XU_PORT:-}" ]] && PORT="$(grep '^listen:' /etc/xu/server.yaml | head -1 | grep -o ':[0-9]*"$' | tr -d ':"')" && PORT="${PORT:-4433}"
-    [[ -z "${XU_MBPS:-}" || "${XU_MBPS}" == "0" ]] && MBPS="$(grep '^down_mbps:' /etc/xu/server.yaml | head -1 | awk '{print $2}')" && MBPS="${MBPS:-0}"
+    [[ -z "${XU_PSK:-}" ]] && PSK="$(grep '^psk:' /etc/xu/server.yaml | head -1 | sed 's/^psk: *"\(.*\)"/\1/' || true)"
+    [[ -z "${XU_CC:-}" ]] && CC="$(grep '^cc:' /etc/xu/server.yaml | head -1 | awk '{print $2}' || true)" && CC="${CC:-auto}"
+    [[ -z "${XU_PORT:-}" ]] && PORT="$(grep '^listen:' /etc/xu/server.yaml | head -1 | grep -o ':[0-9]*"$' | tr -d ':"' || true)" && PORT="${PORT:-4433}"
+    [[ -z "${XU_MBPS:-}" || "${XU_MBPS}" == "0" ]] && MBPS="$(grep '^down_mbps:' /etc/xu/server.yaml | head -1 | awk '{print $2}' || true)" && MBPS="${MBPS:-0}"
     info "已保留现有 PSK / cc=${CC} / 端口=${PORT}（客户端无需改动）"
   fi
 fi
