@@ -32,10 +32,13 @@ func (p *lossyPipe) send(ch chan []byte, pkt []byte) error {
 		return nil // 模拟丢包：静默丢弃
 	}
 	cp := append([]byte(nil), pkt...)
-	select {
-	case ch <- cp:
-	default: // 队列满=丢包
-	}
+	// 模拟 15ms 单向延迟（真实网络 RTT 量级；即时管道会掩盖时序问题）
+	time.AfterFunc(15*time.Millisecond, func() {
+		select {
+		case ch <- cp:
+		default:
+		}
+	})
 	return nil
 }
 

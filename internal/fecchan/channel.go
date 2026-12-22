@@ -60,6 +60,17 @@ type Channel struct {
 	closed    bool
 	err       error
 
+	// pacing: 令牌桶限速（FEC 绕过 QUIC CC，必须自限速防压垮线路）
+	rateMu   sync.Mutex
+	rateBps  float64   // 当前发送速率 bytes/s（含冗余）
+	tokens   float64
+	lastFill time.Time
+	rttEst   time.Duration // ACK 往返估计
+	sendTime map[uint64]time.Time
+	lastCut  time.Time
+	lastNackUpto uint64
+	lastNackAt   time.Time
+
 	dec *fec.Decoder
 	// 组内块头: blockID(8) + chunk。FEC 组粒度=单块（k=1 简化）或聚合。
 	// v0.4 采用每块一个 FEC 组（k=1,m=2）：实现简单、修复及时；后续可聚合提效。
@@ -125,6 +136,11 @@ func newChannel(parent context.Context, conn DatagramConn) *Channel {
 	}
 	c.readCond = sync.NewCond(&c.recvMu)
 	c.ackCond = sync.NewCond(&c.sendMu)
+	c.rateBps = 1024 * 1024 // 起步 1MB/s，按 ACK/NACK 自适应
+	c.tokens = 32 * 1024
+	c.lastFill = time.Now()
+	c.rttEst = 300 * time.Millisecond
+	c.sendTime = make(map[uint64]time.Time)
 	enc, _ := fec.NewEncoder(1, fecM)
 	c.blockEnc = enc
 	nenc, _ := fec.NewEncoder(1, 5) // NACK 重发高冗余
@@ -147,34 +163,37 @@ func (c *Channel) keepalive() {
 
 // Write 切块发送（每块独立 FEC 组）。
 func (c *Channel) Write(p []byte) (int, error) {
-	c.sendMu.Lock()
-	defer c.sendMu.Unlock()
-	if c.closed {
-		return 0, io.ErrClosedPipe
-	}
 	total := 0
 	for len(p) > 0 {
-		n := len(p)
-		if n > blockPayload {
-			n = blockPayload
+		c.sendMu.Lock()
+		if c.closed {
+			c.sendMu.Unlock()
+			return total, io.ErrClosedPipe
 		}
-		chunk := make([]byte, 8+n)
-		binary.BigEndian.PutUint64(chunk[0:8], c.nextBlock)
-		copy(chunk[8:], p[:n])
-		if err := c.sendBlock(c.nextBlock, chunk); err != nil {
-			return total, err
-		}
-		c.sentBlocks[c.nextBlock] = chunk
-		c.nextBlock++
-		total += n
-		p = p[n:]
-		// 滑窗：未确认块过多时等待 ACK（Cond 广播，无竞态）
+		// 滑窗:未确认块过多时等待 ACK(Cond 释放 sendMu,onAck 可进入)
 		for len(c.sentBlocks) > 512 && !c.closed {
 			c.ackCond.Wait()
 		}
 		if c.closed {
+			c.sendMu.Unlock()
 			return total, io.ErrClosedPipe
 		}
+		n := len(p)
+		if n > blockPayload {
+			n = blockPayload
+		}
+		id := c.nextBlock
+		chunk := make([]byte, 8+n)
+		binary.BigEndian.PutUint64(chunk[0:8], id)
+		copy(chunk[8:], p[:n])
+		c.sentBlocks[id] = chunk
+		c.nextBlock++
+		c.sendMu.Unlock() // pace/网络发送在锁外,避免与 onAck 死锁
+		if err := c.sendBlock(id, chunk); err != nil {
+			return total, err
+		}
+		total += n
+		p = p[n:]
 	}
 	return total, nil
 }
@@ -183,15 +202,52 @@ func (c *Channel) sendBlock(id uint64, chunk []byte) error {
 	return c.sendBlockWith(c.blockEnc, id, chunk)
 }
 
+func (c *Channel) pace(n int) error {
+	for {
+		c.rateMu.Lock()
+		now := time.Now()
+		c.tokens += c.rateBps * now.Sub(c.lastFill).Seconds()
+		c.lastFill = now
+		if c.tokens > c.rateBps*0.2 { // 桶上限 200ms 突发
+			c.tokens = c.rateBps * 0.2
+		}
+		if c.tokens >= float64(n) {
+			c.tokens -= float64(n)
+			c.rateMu.Unlock()
+			return nil
+		}
+		need := float64(n) - c.tokens
+		wait := time.Duration(need / c.rateBps * float64(time.Second))
+		c.rateMu.Unlock()
+		if wait < time.Millisecond {
+			wait = time.Millisecond
+		}
+		if wait > 100*time.Millisecond {
+			wait = 100 * time.Millisecond
+		}
+		select {
+		case <-c.ctx.Done():
+			return c.ctx.Err()
+		case <-time.After(wait):
+		}
+	}
+}
+
 func (c *Channel) sendBlockWith(enc *fec.Encoder, id uint64, chunk []byte) error {
 	shards, err := enc.Encode(chunk)
 	if err != nil {
 		return err
 	}
+	c.rateMu.Lock()
+	c.sendTime[id] = time.Now()
+	c.rateMu.Unlock()
 	for _, s := range shards {
 		frame := make([]byte, 1+len(s))
 		frame[0] = frameData
 		copy(frame[1:], s)
+		if err := c.pace(len(frame)); err != nil {
+			return err
+		}
 		if err := c.conn.SendDatagram(frame); err != nil {
 			return err
 		}
@@ -259,23 +315,69 @@ func (c *Channel) onData(shard []byte) {
 	ack := make([]byte, 9)
 	ack[0] = frameAck
 	binary.BigEndian.PutUint64(ack[1:9], ackAt)
+	// ACK 冗余 2 份:丢失会卡死发送窗口
+	c.conn.SendDatagram(ack)
 	c.conn.SendDatagram(ack)
 }
 
 func (c *Channel) onAck(upto uint64) {
 	c.sendMu.Lock()
+	acked := 0
 	for id := range c.sentBlocks {
 		if id < upto {
 			delete(c.sentBlocks, id)
+			acked++
 		}
 	}
+	c.rateMu.Lock()
+	for id := range c.sendTime {
+		if id < upto {
+			delete(c.sendTime, id)
+		}
+	}
+	c.rateMu.Unlock()
 	c.ackCond.Broadcast()
 	c.sendMu.Unlock()
+	if acked > 0 {
+		c.rateMu.Lock()
+		// RTT 估计（最早未确认块的发送时间）
+		if st, ok := c.sendTime[upto-1]; ok {
+			rtt := time.Since(st)
+			if rtt > 20*time.Millisecond && rtt < 5*time.Second {
+				c.rttEst = (c.rttEst*7 + rtt) / 8
+			}
+			delete(c.sendTime, upto-1)
+		}
+		// 加性增：每 ACK 提升 ~1 块/RTT 的速率
+		c.rateBps += float64(acked*blockPayload) / c.rttEst.Seconds()
+		if c.rateBps > 12*1024*1024 { // 上限 12MB/s（含冗余）
+			c.rateBps = 12 * 1024 * 1024
+		}
+		c.rateMu.Unlock()
+	}
 }
 
 func (c *Channel) onNack(upto uint64) {
+	// 丢包信号：速率 ×0.85（每 200ms 最多降一次，防 NACK 连环降速）
+	c.rateMu.Lock()
+	if time.Since(c.lastCut) > 200*time.Millisecond {
+		c.rateBps *= 0.85
+		if c.rateBps < 500*1024 {
+			c.rateBps = 500 * 1024
+		}
+		c.lastCut = time.Now()
+	}
+	c.rateMu.Unlock()
 	// NACK 语义 = 接收端连续序列卡点：重发从卡点起的全部未确认块
 	//（单块 NACK 在突发丢包下逐个请求太慢，批量重发配合 FEC 冗余快速补齐）
+	// 去抖:同一卡点 300ms 内只重发一次(等修复分片到达)
+	c.rateMu.Lock()
+	if upto == c.lastNackUpto && time.Since(c.lastNackAt) < 300*time.Millisecond {
+		c.rateMu.Unlock()
+		return
+	}
+	c.lastNackUpto, c.lastNackAt = upto, time.Now()
+	c.rateMu.Unlock()
 	c.sendMu.Lock()
 	var ids []uint64
 	for id := range c.sentBlocks {
@@ -284,13 +386,17 @@ func (c *Channel) onNack(upto uint64) {
 		}
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	if len(ids) > 64 {
-		ids = ids[:64] // 每轮最多重发 64 块，防风暴
+	if len(ids) > 16 {
+		ids = ids[:16] // 每轮最多 16 块,优先缺口附近,防重发风暴饿死新数据
 	}
-	for _, id := range ids {
-		c.sendBlockWith(c.nackEnc, id, c.sentBlocks[id])
+	chunks := make([][]byte, len(ids))
+	for i, id := range ids {
+		chunks[i] = c.sentBlocks[id]
 	}
-	c.sendMu.Unlock()
+	c.sendMu.Unlock() // 锁外 pace+发送
+	for i, id := range ids {
+		c.sendBlockWith(c.nackEnc, id, chunks[i])
+	}
 }
 
 // Read 阻塞读有序数据。
@@ -369,7 +475,10 @@ func (c *Channel) StartNack() {
 					f := make([]byte, 9)
 					f[0] = frameNack
 					binary.BigEndian.PutUint64(f[1:9], c.nextRecvGap())
-					c.conn.SendDatagram(f)
+					// NACK 冗余 3 份:40% 丢包下单份丢失率 40%,3 份全丢仅 6.4%
+					for i := 0; i < 3; i++ {
+						c.conn.SendDatagram(f)
+					}
 				}
 			}
 		}
