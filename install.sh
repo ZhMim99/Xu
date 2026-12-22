@@ -15,8 +15,11 @@
 #   XU_MIRROR=1         强制使用 GitHub 加速镜像下载
 #
 # 其他子命令:
+#   ... install.sh version     显示已装版本并对比最新版（提示是否需升级）
 #   ... install.sh uninstall   卸载（保留配置备份）
 #   ... install.sh status      查看状态
+#
+# 升级: 重跑 install 即自动升级到最新 Release（保留 PSK/端口/cc，客户端无需改动）
 # ============================================================================
 set -euo pipefail
 
@@ -34,21 +37,52 @@ warn(){ echo -e "${YELLOW}[xu]${PLAIN} $*"; }
 die(){ echo -e "${RED}[xu] ERROR:${PLAIN} $*" >&2; exit 1; }
 
 # ---------- 子命令 ----------
+latest_ver(){ # 查询最新 Release tag（失败回退空）
+  local t=""
+  if command -v curl >/dev/null; then
+    t=$(curl -fsSL --connect-timeout 10 "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null | grep -o '"tag_name": *"[^"]*"' | head -1 | cut -d'"' -f4 || true)
+  elif command -v wget >/dev/null; then
+    t=$(wget -q --timeout=15 -O- "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null | grep -o '"tag_name": *"[^"]*"' | head -1 | cut -d'"' -f4 || true)
+  fi
+  echo "$t"
+}
+installed_ver(){ # 已装版本: 优先版本标记文件，回退二进制自报
+  if [[ -f /etc/xu/version ]]; then cat /etc/xu/version; return; fi
+  if [[ -x /usr/local/bin/xu ]]; then /usr/local/bin/xu version 2>/dev/null | awk '{print "v"$2}'; return; fi
+  echo ""
+}
+
 case "${1:-install}" in
+  version)
+    cur="$(installed_ver)"
+    if [[ -z "$cur" ]]; then warn "未安装 xu"; else info "已安装版本: ${cur}"; fi
+    latest="$(latest_ver)"
+    if [[ -z "$latest" ]]; then
+      warn "无法查询最新版本（网络问题），请稍后重试"
+    elif [[ -z "$cur" ]]; then
+      info "最新版本: ${latest}（运行 install 安装）"
+    elif [[ "$cur" == "$latest" ]]; then
+      info "最新版本: ${latest} —— 已是最新，无需升级 ✔"
+    else
+      warn "最新版本: ${latest} —— 有新版！升级命令（PSK 保留，客户端无需改动）:"
+      echo "  bash <(wget -qO- https://raw.githubusercontent.com/${REPO}/main/install.sh)"
+    fi
+    exit 0;;
   uninstall)
     [[ $EUID -eq 0 ]] || die "请以 root 运行"
     systemctl disable --now xu 2>/dev/null || true
-    rm -f /etc/systemd/system/xu.service /usr/local/bin/xu
+    rm -f /etc/systemd/system/xu.service /usr/local/bin/xu /etc/xu/version
     systemctl daemon-reload
     [[ -f /etc/xu/server.yaml ]] && cp /etc/xu/server.yaml "/etc/xu/server.yaml.uninstalled.$(date +%s)"
     info "已卸载（配置备份在 /etc/xu/）"
     exit 0;;
   status)
+    cur="$(installed_ver)"; [[ -n "$cur" ]] && info "版本: ${cur}"
     systemctl status xu --no-pager -l 2>/dev/null || true
     ss -ulnp 2>/dev/null | grep ":${PORT}" || true
     exit 0;;
   install) ;;
-  *) die "未知子命令: $1（支持 install|uninstall|status）";;
+  *) die "未知子命令: $1（支持 install|version|status|uninstall）";;
 esac
 
 # ---------- 环境检查 ----------
@@ -137,15 +171,30 @@ unzip -q -o "$TMP/$ZIP" -d "$TMP/pkg"
 BIN="$TMP/pkg/xu-linux-${ARCH}"
 [[ -f "$BIN" ]] || die "包内缺少二进制"
 
-# ---------- 安装 ----------
+# ---------- 安装 / 升级 ----------
+mkdir -p /etc/xu
+OLD_VER="$(installed_ver)"
+if [[ -n "$OLD_VER" ]]; then
+  if [[ "$OLD_VER" == "$VER" && "${XU_FORCE:-0}" != "1" ]]; then
+    info "已安装 ${OLD_VER}，与目标版本相同，无需升级（强制重装: XU_FORCE=1）"
+    systemctl restart xu 2>/dev/null || true
+    exit 0
+  fi
+  info "升级: ${OLD_VER} -> ${VER}"
+  # 升级保留现有 PSK 与 cc/端口配置（除非显式传参覆盖）
+  if [[ -f /etc/xu/server.yaml ]]; then
+    cp /etc/xu/server.yaml "/etc/xu/server.yaml.bak.$(date +%s)"
+    [[ -z "${XU_PSK:-}" ]] && PSK="$(grep '^psk:' /etc/xu/server.yaml | head -1 | sed 's/^psk: *"\(.*\)"/\1/')"
+    [[ -z "${XU_CC:-}" ]] && CC="$(grep '^cc:' /etc/xu/server.yaml | head -1 | awk '{print $2}')" && CC="${CC:-auto}"
+    [[ -z "${XU_PORT:-}" ]] && PORT="$(grep '^listen:' /etc/xu/server.yaml | head -1 | grep -o ':[0-9]*"$' | tr -d ':"')" && PORT="${PORT:-4433}"
+    [[ -z "${XU_MBPS:-}" || "${XU_MBPS}" == "0" ]] && MBPS="$(grep '^down_mbps:' /etc/xu/server.yaml | head -1 | awk '{print $2}')" && MBPS="${MBPS:-0}"
+    info "已保留现有 PSK / cc=${CC} / 端口=${PORT}（客户端无需改动）"
+  fi
+fi
 info "安装到 /usr/local/bin/xu ..."
 install -m 755 "$BIN" /usr/local/bin/xu
-mkdir -p /etc/xu
+echo "$VER" > /etc/xu/version
 [[ -z "$PSK" ]] && PSK="$(head -c 24 /dev/urandom | base64 | tr -d '/+=' | head -c 32)"
-if [[ -f /etc/xu/server.yaml ]]; then
-  cp /etc/xu/server.yaml "/etc/xu/server.yaml.bak.$(date +%s)"
-  warn "已有配置备份为 /etc/xu/server.yaml.bak.*"
-fi
 umask 077
 {
   echo "listen: \"[::]:${PORT}\""
@@ -217,6 +266,7 @@ echo "  socks5: \"127.0.0.1:10808\""
 echo "  cc: auto"
 echo
 warn "云服务器（AWS/GCP/甲骨文等）请在控制台安全组放行 UDP ${PORT}"
+echo "查版本/升级: bash <(wget -qO- https://raw.githubusercontent.com/${REPO}/main/install.sh) version"
 echo "管理: systemctl status xu | journalctl -u xu -f"
 echo "卸载: bash <(wget -qO- https://raw.githubusercontent.com/${REPO}/main/install.sh) uninstall"
 echo -e "${GREEN}=============================================${PLAIN}"

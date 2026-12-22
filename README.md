@@ -71,7 +71,12 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ZhMim99/Xu/main/install.sh)
 XU_PORT=8443 bash <(wget -qO- https://raw.githubusercontent.com/ZhMim99/Xu/main/install.sh)
 ```
 
-管理：`... install.sh status` 查看状态；`... install.sh uninstall` 卸载。
+管理：`... install.sh version` **查看已装版本并对比最新版**（提示是否需升级）；
+`... install.sh status` 查看状态；`... install.sh uninstall` 卸载。
+
+**升级**：重跑同一条 install 命令即自动升级到最新 Release——
+自动保留现有 PSK / 端口 / 拥塞控制配置，**客户端无需任何改动**；
+已是最新则提示后跳过（强制重装用 `XU_FORCE=1`）。
 
 方式 B：从 Releases 下载 linux 包拷到服务器解压后：
 
