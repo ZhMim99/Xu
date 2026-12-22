@@ -137,8 +137,21 @@ fi
 # ---------- 版本解析 ----------
 if [[ -z "$VER" ]]; then
   info "查询最新版本..."
-  VER=$(fetch_text "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null | grep -o '"tag_name": *"[^"]*"' | head -1 | cut -d'"' -f4 || true)
-  [[ -n "$VER" ]] || VER="v0.3.0"
+  # 通道1: releases/latest API
+  VER=$(fetch_text "https://api.github.com/repos/${REPO}/releases/latest" | grep -o '"tag_name": *"[^"]*"' | head -1 | cut -d'"' -f4 || true)
+  # 通道2: releases 列表取第一个 tag（latest 接口偶发缓存/限流）
+  if [[ -z "$VER" ]]; then
+    VER=$(fetch_text "https://api.github.com/repos/${REPO}/releases?per_page=1" | grep -o '"tag_name": *"[^"]*"' | head -1 | cut -d'"' -f4 || true)
+  fi
+  # 通道3: releases/latest 网页重定向 Location 中的 tag
+  if [[ -z "$VER" && "$DL" == curl ]]; then
+    VER=$(curl -fsSI --connect-timeout 10 "https://github.com/${REPO}/releases/latest" 2>/dev/null | grep -i '^location:' | grep -o 'tag/v[0-9][^[:space:]]*' | cut -d/ -f2 | tr -d '\r' || true)
+  fi
+  if [[ -z "$VER" ]]; then
+    die "无法查询最新版本（GitHub API 与网页均不可达）。
+  指定版本安装: XU_VER=v0.4.0 bash <(wget -qO- https://raw.githubusercontent.com/${REPO}/main/install.sh)
+  或查看 https://github.com/${REPO}/releases 后手动指定 XU_VER"
+  fi
 fi
 info "版本: ${VER}  架构: linux/${ARCH}  拥塞控制: ${CC}"
 
