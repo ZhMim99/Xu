@@ -13,6 +13,7 @@ import (
 	"github.com/sagernet/quic-go"
 
 	"xu/internal/auth"
+	"xu/internal/fecmux"
 	"xu/internal/config"
 	"xu/internal/proto"
 	"xu/internal/transport"
@@ -79,26 +80,45 @@ func (s *Server) handleConn(ctx context.Context, conn *quic.Conn) {
 	stream.Close()
 	log.Printf("client authenticated: %s", conn.RemoteAddr())
 	var wg sync.WaitGroup
+	// FEC 数据报通道（与 QUIC stream 并存，客户端按需选用）
+	mux := fecmux.NewOverQUIC(ctx, conn, false)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			ch, err := mux.Accept(ctx)
+			if err != nil {
+				return
+			}
+			wg.Add(1)
+			go func() { defer wg.Done(); s.handleRW(ch) }()
+		}
+	}()
 	for {
 		st, err := conn.AcceptStream(ctx)
 		if err != nil {
 			break
 		}
 		wg.Add(1)
-		go func() { defer wg.Done(); s.handleStream(st) }()
+		go func() { defer wg.Done(); s.handleRW(st) }()
 	}
+	mux.Close()
 	wg.Wait()
 }
 
-func (s *Server) handleStream(st *quic.Stream) {
+func (s *Server) handleRW(st io.ReadWriteCloser) {
 	defer st.Close()
-	st.SetDeadline(time.Now().Add(10 * time.Second))
+	if qs, ok := st.(*quic.Stream); ok {
+		qs.SetDeadline(time.Now().Add(10 * time.Second))
+	}
 	cmd, addr, err := proto.ReadRequest(st)
 	if err != nil || cmd != proto.CmdConnect {
 		proto.WriteResponse(st, proto.StatusCmdNotSupported)
 		return
 	}
-	st.SetDeadline(time.Time{})
+	if qs, ok := st.(*quic.Stream); ok {
+		qs.SetDeadline(time.Time{})
+	}
 	target, err := net.DialTimeout("tcp", addr, s.cfg.DialTimeoutDur())
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {

@@ -29,6 +29,7 @@ func quicConfig() *quic.Config {
 		KeepAlivePeriod:       15 * time.Second,
 		MaxIncomingStreams:    1024,
 		MaxIncomingUniStreams: 0,
+		EnableDatagrams:       true, // fec transport 依赖 RFC 9221
 		InitialStreamReceiveWindow:     8 * 1024 * 1024,
 		MaxStreamReceiveWindow:         32 * 1024 * 1024,
 		InitialConnectionReceiveWindow: 16 * 1024 * 1024,

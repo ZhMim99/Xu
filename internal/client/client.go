@@ -13,6 +13,7 @@ import (
 	"github.com/sagernet/quic-go"
 
 	"xu/internal/auth"
+	"xu/internal/fecmux"
 	"xu/internal/config"
 	"xu/internal/proto"
 	"xu/internal/socks5"
@@ -24,6 +25,7 @@ type Client struct {
 
 	mu   sync.Mutex
 	conn *quic.Conn
+	mux  *fecmux.Mux
 }
 
 func New(cfg *config.Client) *Client { return &Client{cfg: cfg} }
@@ -36,6 +38,7 @@ func (c *Client) session(ctx context.Context) (*quic.Conn, error) {
 		select {
 		case <-c.conn.Context().Done():
 			c.conn = nil
+			c.mux = nil
 		default:
 			return c.conn, nil
 		}
@@ -70,6 +73,10 @@ func (c *Client) session(ctx context.Context) (*quic.Conn, error) {
 	st.SetDeadline(time.Time{})
 	log.Printf("xu client connected to %s (authenticated)", c.cfg.Server)
 	c.conn = conn
+	if c.cfg.Transport == "fec" {
+		c.mux = fecmux.NewOverQUIC(ctx, conn, true)
+		log.Printf("xu client transport=fec (datagram+FEC)")
+	}
 	return conn, nil
 }
 
@@ -79,24 +86,41 @@ func (c *Client) dial(ctx context.Context, addr string) (io.ReadWriteCloser, err
 	if err != nil {
 		return nil, err
 	}
-	st, err := conn.OpenStreamSync(ctx)
-	if err != nil {
-		// 连接可能已失效：清缓存重试一次
+	var st io.ReadWriteCloser
+	if c.cfg.Transport == "fec" {
 		c.mu.Lock()
-		if c.conn == conn {
-			c.conn = nil
-		}
+		mux := c.mux
 		c.mu.Unlock()
-		conn, err = c.session(ctx)
+		if mux == nil {
+			return nil, fmt.Errorf("fec mux not ready")
+		}
+		ch, err := mux.Open()
 		if err != nil {
 			return nil, err
 		}
-		st, err = conn.OpenStreamSync(ctx)
+		st = ch
+	} else {
+		qst, err := conn.OpenStreamSync(ctx)
 		if err != nil {
-			return nil, err
+			// 连接可能已失效：清缓存重试一次
+			c.mu.Lock()
+			if c.conn == conn {
+				c.conn = nil
+				c.mux = nil
+			}
+			c.mu.Unlock()
+			conn, err = c.session(ctx)
+			if err != nil {
+				return nil, err
+			}
+			qst, err = conn.OpenStreamSync(ctx)
+			if err != nil {
+				return nil, err
+			}
 		}
+		qst.SetDeadline(time.Now().Add(15 * time.Second))
+		st = qst
 	}
-	st.SetDeadline(time.Now().Add(15 * time.Second))
 	if err := proto.WriteRequest(st, proto.CmdConnect, addr); err != nil {
 		st.Close()
 		return nil, err
@@ -106,7 +130,9 @@ func (c *Client) dial(ctx context.Context, addr string) (io.ReadWriteCloser, err
 		st.Close()
 		return nil, err
 	}
-	st.SetDeadline(time.Time{})
+	if qs, ok := st.(*quic.Stream); ok {
+		qs.SetDeadline(time.Time{})
+	}
 	if status != proto.StatusOK {
 		st.Close()
 		return nil, fmt.Errorf("remote dial %s failed (status %d)", addr, status)

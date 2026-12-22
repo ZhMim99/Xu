@@ -8,4 +8,5 @@ socks5: "127.0.0.1:10808"      # 本地 SOCKS5 入口（Clash 类客户端指向
 auth_window: 30
 cc: auto                       # auto(推荐)/bbr/brutal(需 up_mbps)/cubic
 # cc: brutal 时声明上行带宽:
-# up_mbps: 30
+# up_mbps: 30# 高丢包线路（晚高峰丢包 >10%）启用 FEC 通道:
+# transport: fec

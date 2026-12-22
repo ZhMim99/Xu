@@ -23,6 +23,7 @@ type Client struct {
 	AuthWindow int    `yaml:"auth_window"` // 秒，默认 30
 	CC         string `yaml:"cc"`          // 拥塞控制: bbr(默认)/cubic/brutal
 	UpMbps     int    `yaml:"up_mbps"`     // brutal: 本端发送带宽 Mbps（客户端=上行）
+	Transport  string `yaml:"transport"`   // quic(默认)/fec(数据报+FEC，抗高丢包)
 }
 
 type Server struct {
@@ -34,6 +35,7 @@ type Server struct {
 	DialTimeout int   `yaml:"dial_timeout"` // 目标拨号超时秒数，默认 10
 	CC          string `yaml:"cc"`           // 拥塞控制: bbr(默认)/cubic/brutal
 	DownMbps    int   `yaml:"down_mbps"`     // brutal: 服务端发送(下行)带宽 Mbps
+	Transport   string `yaml:"transport"`    // quic(默认)/fec；服务端两种同时支持
 }
 
 func LoadClient(path string) (*Client, error) {

@@ -160,13 +160,26 @@ configs/             配置模板 + Clash 覆写脚本
 scripts/             一键部署 / 远程安装
 ```
 
+## FEC 前向纠错传输（v0.4，`transport: fec`）
+
+参考 tsubasa 的机制思路（clean-room 自研，未复制其代码）：在 QUIC DATAGRAM
+（RFC 9221）上自建可靠流——数据切块，每块 RS-FEC 编码（1 数据 + 3 修复分片），
+丢包直接用修复分片重建，**不触发"丢包→重传→拥塞降速"循环**；修不回的块
+NACK 批量重传（高冗余 1+5）。多流经 fecmux 复用同一 QUIC 连接。
+
+- 配置：客户端 `transport: fec`（服务端自动同时支持两种通道，无需配置）
+- 注入丢包测试：5%/20%/40% 丢包下 256KB-1MB 回显全部字节级一致
+- 代价：干净线路 ~4x 分片冗余开销（每块 1+3），适合高丢包线路；
+  干净线路请用默认 `transport: quic`
+- 与 cc 的关系：fec 通道绕过 QUIC stream 拥塞控制，cc 配置对其不生效
+
 ## 路线图
 
 - [x] v0.1 QUIC 主通道 + SOCKS5 + PSK 认证
 - [x] v0.2 BBR / Brutal 可切换拥塞控制
 - [x] v0.3 auto 自适应拥塞控制（BBR + 有界丢包补偿）
 - [ ] UDP associate 转发
-- [ ] FEC 前向纠错（极端丢包 >50% 场景）
+- [x] v0.4 FEC 前向纠错传输（transport: fec，40% 丢包测试通过）
 - [ ] HTTP CONNECT 入口、真证书/ACME、0-RTT
 - [ ] FakeTCP/KCP 降级通道（UDP 被封锁场景）
 
