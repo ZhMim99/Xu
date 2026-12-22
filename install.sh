@@ -110,11 +110,18 @@ else
   else die "请先安装 curl"; fi
   DL=curl
 fi
-fetch(){ # fetch <url> <out>
-  if [[ "$DL" == curl ]]; then curl -fsSL --connect-timeout 15 --retry 2 -o "$2" "$1"
-  else wget -q --timeout=20 --tries=2 -O "$2" "$1"; fi
+fetch(){ # fetch <url> <out>  下载失败返回 1；|| rc=$? 防止 set -e 提前退出
+  rm -f "$2" 2>/dev/null || true
+  local rc=0
+  if [[ "$DL" == curl ]]; then
+    curl -fsSL --connect-timeout 10 --max-time 120 --retry 1 -o "$2" "$1" 2>/dev/null || rc=$?
+  else
+    wget -q --timeout=15 --tries=1 -O "$2" "$1" 2>/dev/null || rc=$?
+  fi
+  if [[ $rc -ne 0 || ! -s "$2" ]]; then rm -f "$2" 2>/dev/null || true; return 1; fi
+  return 0
 }
-fetch_text(){ if [[ "$DL" == curl ]]; then curl -fsSL --connect-timeout 15 "$1"; else wget -q --timeout=20 -O- "$1"; fi; }
+fetch_text(){ if [[ "$DL" == curl ]]; then curl -fsSL --connect-timeout 10 --max-time 30 "$1" 2>/dev/null; else wget -q --timeout=15 --tries=1 -O- "$1" 2>/dev/null; fi; }
 
 # unzip 保障
 if ! command -v unzip >/dev/null; then
@@ -133,7 +140,7 @@ if [[ -z "$VER" ]]; then
 fi
 info "版本: ${VER}  架构: linux/${ARCH}  拥塞控制: ${CC}"
 
-# ---------- 下载（直连失败自动切换加速镜像） ----------
+# ---------- 下载（直连失败自动切换加速镜像；显式容错，任何失败都有提示） ----------
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 ZIP="xu-linux-${ARCH}.zip"
@@ -142,19 +149,30 @@ MIRRORS=(
   "https://ghproxy.net/https://github.com/${REPO}/releases/download/${VER}/${ZIP}"
   "https://gh-proxy.com/https://github.com/${REPO}/releases/download/${VER}/${ZIP}"
   "https://ghfast.top/https://github.com/${REPO}/releases/download/${VER}/${ZIP}"
+  "https://mirror.ghproxy.com/https://github.com/${REPO}/releases/download/${VER}/${ZIP}"
 )
 ok=0
 if [[ "$MIRROR" != "1" ]]; then
-  info "下载 ${ZIP} ..."
-  if fetch "$DIRECT" "$TMP/$ZIP"; then ok=1; fi
+  info "下载 ${ZIP}（直连，超时 25s）..."
+  if fetch "$DIRECT" "$TMP/$ZIP" || false; then ok=1; fi
+  [[ $ok -eq 1 ]] || warn "直连失败（国内服务器常见），自动尝试加速镜像..."
 fi
 if [[ $ok -eq 0 ]]; then
   for m in "${MIRRORS[@]}"; do
-    warn "直连失败，尝试加速镜像..."
-    if fetch "$m" "$TMP/$ZIP"; then ok=1; break; fi
+    info "镜像: ${m%%/https*} ..."
+    if fetch "$m" "$TMP/$ZIP" || false; then ok=1; break; fi
+    warn "该镜像不可用，换下一个..."
   done
 fi
-[[ $ok -eq 1 ]] || die "下载失败（直连与镜像均不可达），可手动下载后运行 deploy-server.sh"
+if [[ $ok -eq 0 ]]; then
+  echo
+  die "下载失败（直连与全部镜像均不可达）。排查:
+  1) 服务器能否出网: curl -sI https://www.baidu.com | head -1
+  2) 手动指定镜像重试: XU_MIRROR=1 bash <(wget -qO- https://raw.githubusercontent.com/${REPO}/main/install.sh)
+  3) 手动安装: 从 https://github.com/${REPO}/releases/latest 下载 ${ZIP}
+     传到服务器解压后运行其中的 deploy-server.sh"
+fi
+info "下载完成 ($(du -h "$TMP/$ZIP" | cut -f1))"
 
 # sha256 校验（尽力而为：校验文件下载失败不阻断）
 if fetch "https://github.com/${REPO}/releases/download/${VER}/SHA256SUMS.txt" "$TMP/sums.txt" 2>/dev/null \
