@@ -30,3 +30,7 @@ scripts/upload-and-deploy.sh
 .box-agent-scratch/
 __pycache__/
 xu*.exe~
+
+# 用户个人配置与杂项
+flclash-xu.yaml
+nul
