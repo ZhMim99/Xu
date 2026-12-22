@@ -45,7 +45,11 @@ func (c *Client) session(ctx context.Context) (*quic.Conn, error) {
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	conn, err := transport.Dial(dialCtx, c.cfg.Server, transport.ClientTLS(c.cfg.SNI, c.cfg.Insecure))
+	dial := transport.Dial
+	if c.cfg.Transport == "udpfec" {
+		dial = transport.DialFEC
+	}
+	conn, err := dial(dialCtx, c.cfg.Server, transport.ClientTLS(c.cfg.SNI, c.cfg.Insecure))
 	if err != nil {
 		return nil, fmt.Errorf("dial server: %w", err)
 	}

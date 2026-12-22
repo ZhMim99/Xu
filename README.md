@@ -160,18 +160,25 @@ configs/             配置模板 + Clash 覆写脚本
 scripts/             一键部署 / 远程安装
 ```
 
-## FEC 前向纠错传输（v0.4，`transport: fec`）
+## FEC 前向纠错（v0.6，`transport: udpfec`）
 
-参考 tsubasa 的机制思路（clean-room 自研，未复制其代码）：在 QUIC DATAGRAM
-（RFC 9221）上自建可靠流——数据切块，每块 RS-FEC 编码（1 数据 + 3 修复分片），
-丢包直接用修复分片重建，**不触发"丢包→重传→拥塞降速"循环**；修不回的块
-NACK 批量重传（高冗余 1+5）。多流经 fecmux 复用同一 QUIC 连接。
+架构：FEC 放在 **QUIC 之下**（`internal/fecconn` 包装 `net.PacketConn`），
+重传/排序/FIN/多路复用全部交给 QUIC 本身，无手写可靠层。
+数据包立即发出，每组（≤10 包或 5ms 超时）按对端报告的丢包率补 RS 修复包
+（二项分布定尾：整组修不回概率 <0.5%）；干净线路零修复包。
+丢包率按线上包序号统计（修复前真实丢包），上升快下降慢。
 
-- 配置：客户端 `transport: fec`（服务端自动同时支持两种通道，无需配置）
-- 注入丢包测试：5%/20%/40% 丢包下 256KB-1MB 回显全部字节级一致
-- 代价：干净线路 ~4x 分片冗余开销（每块 1+3），适合高丢包线路；
-  干净线路请用默认 `transport: quic`
-- 与 cc 的关系：fec 通道绕过 QUIC stream 拥塞控制，cc 配置对其不生效
+进程内中继实测（RTT 120ms，4MB 下载，`XU_BENCH=1 go test ./internal/fecconn`）：
+- 20% 丢包：bbr 4.9→**19.0 Mbit/s**（3.9x），auto 14.2→19.5 Mbit/s
+- 10% 丢包：auto 23.4→27.4 Mbit/s；cubic 5% 丢包提速 ~3x
+- 0-1% 丢包：无收益（开销 x1.05），请用默认 quic
+- 代价：20% 丢包时线上字节 x2.08
+
+注意：`udpfec` 服务端只接受 `udpfec` 客户端，**建议另开端口测试**；
+FEC 层无认证（数据安全由内层 QUIC 保证），公网长期使用前需补丢包报告认证。
+Linux 真机对比：`sudo tools/netem-bench.sh ./xu`（netns + netem）。
+旧 `transport: fec`（DATAGRAM 手写可靠层）已废弃：k=1 实为复制发包、
+组号撞车、尾部丢包挂住等设计缺陷，勿用。
 
 ## 路线图
 
@@ -179,7 +186,8 @@ NACK 批量重传（高冗余 1+5）。多流经 fecmux 复用同一 QUIC 连接
 - [x] v0.2 BBR / Brutal 可切换拥塞控制
 - [x] v0.3 auto 自适应拥塞控制（BBR + 有界丢包补偿）
 - [ ] UDP associate 转发
-- [x] v0.4 FEC 前向纠错传输（transport: fec，40% 丢包测试通过）
+- [x] v0.4-0.5 FEC 初版（已废弃，设计缺陷）
+- [x] v0.6 FEC 重构为 QUIC 下层 PacketConn（transport: udpfec，20% 丢包 3.9x）
 - [ ] HTTP CONNECT 入口、真证书/ACME、0-RTT
 - [ ] FakeTCP/KCP 降级通道（UDP 被封锁场景）
 

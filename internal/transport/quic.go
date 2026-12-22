@@ -12,24 +12,27 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"math/big"
+	"net"
 	"time"
 
 	"github.com/sagernet/quic-go"
-	congestion "github.com/sagernet/sing-quic/congestion_meta2"
 	congestion1 "github.com/sagernet/sing-quic/congestion_meta1"
+	congestion "github.com/sagernet/sing-quic/congestion_meta2"
 	hyCC "github.com/sagernet/sing-quic/hysteria/congestion"
 	singlogger "github.com/sagernet/sing/common/logger"
+
+	"xu/internal/fecconn"
 )
 
 const ALPN = "xu"
 
 func quicConfig() *quic.Config {
 	return &quic.Config{
-		MaxIdleTimeout:        60 * time.Second,
-		KeepAlivePeriod:       15 * time.Second,
-		MaxIncomingStreams:    1024,
-		MaxIncomingUniStreams: 0,
-		EnableDatagrams:       true, // fec transport 依赖 RFC 9221
+		MaxIdleTimeout:                 60 * time.Second,
+		KeepAlivePeriod:                15 * time.Second,
+		MaxIncomingStreams:             1024,
+		MaxIncomingUniStreams:          0,
+		EnableDatagrams:                true, // fec transport 依赖 RFC 9221
 		InitialStreamReceiveWindow:     8 * 1024 * 1024,
 		MaxStreamReceiveWindow:         32 * 1024 * 1024,
 		InitialConnectionReceiveWindow: 16 * 1024 * 1024,
@@ -48,12 +51,12 @@ func GenerateSelfSigned(hosts ...string) (tls.Certificate, error) {
 		return tls.Certificate{}, err
 	}
 	tmpl := x509.Certificate{
-		SerialNumber: serial,
-		Subject:      pkix.Name{CommonName: "xu"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().AddDate(10, 0, 0),
-		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		SerialNumber:          serial,
+		Subject:               pkix.Name{CommonName: "xu"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().AddDate(10, 0, 0),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
 		IsCA:                  true,
 	}
@@ -94,6 +97,54 @@ func Listen(addr string, tlsConf *tls.Config) (*quic.Listener, error) {
 // Dial 建立到服务端的 QUIC 连接（0-RTT 可后续启用）。
 func Dial(ctx context.Context, addr string, tlsConf *tls.Config) (*quic.Conn, error) {
 	return quic.DialAddr(ctx, addr, tlsConf, quicConfig())
+}
+
+func fecQUICConfig() *quic.Config {
+	c := quicConfig()
+	c.InitialPacketSize = 1200 // 线上再加 fecconn.Overhead 字节
+	c.DisablePathMTUDiscovery = true
+	return c
+}
+
+// ListenFEC 同 Listen，但 QUIC 包经过 fecconn。socket 随进程退出释放。
+func ListenFEC(addr string, tlsConf *tls.Config) (*quic.Listener, error) {
+	ua, err := net.ResolveUDPAddr("udp", addr)
+	if err != nil {
+		return nil, err
+	}
+	pc, err := net.ListenUDP("udp", ua)
+	if err != nil {
+		return nil, err
+	}
+	fc := fecconn.Wrap(pc)
+	ln, err := quic.Listen(fc, tlsConf, fecQUICConfig())
+	if err != nil {
+		fc.Close()
+	}
+	return ln, err
+}
+
+// DialFEC 同 Dial，但 QUIC 包经过 fecconn。连接结束时关闭 socket。
+func DialFEC(ctx context.Context, addr string, tlsConf *tls.Config) (*quic.Conn, error) {
+	ua, err := net.ResolveUDPAddr("udp", addr)
+	if err != nil {
+		return nil, err
+	}
+	pc, err := net.ListenUDP("udp", nil)
+	if err != nil {
+		return nil, err
+	}
+	fc := fecconn.Wrap(pc)
+	conn, err := quic.Dial(ctx, fc, ua, tlsConf, fecQUICConfig())
+	if err != nil {
+		fc.Close()
+		return nil, err
+	}
+	context.AfterFunc(conn.Context(), func() {
+		time.Sleep(time.Second) // 让 CONNECTION_CLOSE 发出去
+		fc.Close()
+	})
+	return conn, nil
 }
 
 // SetCC 设置连接的拥塞控制。

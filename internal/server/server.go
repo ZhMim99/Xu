@@ -34,7 +34,11 @@ func (s *Server) Listen() (*quic.Listener, error) {
 	if err != nil {
 		return nil, err
 	}
-	return transport.Listen(s.cfg.Listen, transport.ServerTLS(cert))
+	listen := transport.Listen
+	if s.cfg.Transport == "udpfec" {
+		listen = transport.ListenFEC
+	}
+	return listen(s.cfg.Listen, transport.ServerTLS(cert))
 }
 
 // Serve 在既有监听上运行主循环。
