@@ -52,15 +52,28 @@ xu server (UDP 4433, IPv4/IPv6 双栈)
 **免编译**：从 [Releases](https://github.com/ZhMim99/Xu/releases/latest) 下载对应平台压缩包
 （Windows / Linux amd64/arm64 / macOS，附 SHA256SUMS）。
 
-### 服务端（全新 Debian/Ubuntu 服务器）
+### 服务端（全新 Debian/Ubuntu/CentOS 服务器）
 
-方式 A：本机一条命令（ssh 交互式输密码，不存凭据）：
+**方式 A（推荐）：SSH 登录服务器后一条命令，零交互全自动**：
 
 ```bash
-./scripts/install-remote.sh <服务器IP> [--ssh-port 22] [--port 4433]
+bash <(wget -qO- https://raw.githubusercontent.com/ZhMim99/Xu/main/install.sh)
+# 或
+bash <(curl -fsSL https://raw.githubusercontent.com/ZhMim99/Xu/main/install.sh)
 ```
 
-方式 B：把 `dist/` 二进制和 `scripts/deploy-server.sh` 拷到服务器后：
+自动完成：检测架构 → 查询最新版本 → 下载（直连失败自动切加速镜像）→ SHA256 校验 →
+安装 → 随机 PSK → systemd 常驻自启 → 放行本机防火墙 → 打印 PSK 与客户端配置。
+
+可选环境变量：`XU_PORT=4433 XU_CC=auto XU_VER=v0.3.0 XU_MIRROR=1`，例如：
+
+```bash
+XU_PORT=8443 bash <(wget -qO- https://raw.githubusercontent.com/ZhMim99/Xu/main/install.sh)
+```
+
+管理：`... install.sh status` 查看状态；`... install.sh uninstall` 卸载。
+
+方式 B：从 Releases 下载 linux 包拷到服务器解压后：
 
 ```bash
 sudo ./deploy-server.sh                # 默认 auto 自适应 + 随机 PSK
