@@ -1,0 +1,32 @@
+# 构建产物与本地运行数据
+xu.exe
+xu-new.exe
+xu-bbr.exe
+dist/
+.qa/
+*.log
+
+# 实际配置（含 PSK / 个人节点），只保留 example 模板
+configs/client.yaml
+configs/server.yaml
+configs/client-*.yaml
+configs/flclash-xu.yaml
+*.pem
+
+# 本地临时凭据
+.qa/cred-*.txt
+
+# 个人环境脚本（含真实服务器地址）
+scripts/auto-deploy.py
+scripts/remote-run.py
+scripts/update-server.py
+scripts/update-server2.py
+scripts/upload-and-deploy.sh
+
+# Go
+*.test
+# 会话内部目录
+.box-agent/
+.box-agent-scratch/
+__pycache__/
+xu*.exe~

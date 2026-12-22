@@ -1,0 +1,11 @@
+# xu 客户端配置模板 (Windows/Linux/macOS)
+# 复制为 configs/client.yaml 后填写 server 与 psk（部署脚本会输出 PSK）
+server: "[2001:db8::1]:4433"   # 服务器 IP:端口；IPv6 要带方括号
+psk: "${XU_PSK}"               # 必填：与服务端一致；或用环境变量 XU_PSK
+sni: "xu"
+insecure: true                 # 服务端为自签证书；换真实证书后改 false
+socks5: "127.0.0.1:10808"      # 本地 SOCKS5 入口（Clash 类客户端指向这里）
+auth_window: 30
+cc: auto                       # auto(推荐)/bbr/brutal(需 up_mbps)/cubic
+# cc: brutal 时声明上行带宽:
+# up_mbps: 30

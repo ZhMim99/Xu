@@ -1,0 +1,143 @@
+# Xu
+
+**QUIC-based encrypted tunnel proxy with adaptive congestion control.**
+为高延迟、高丢包、丢包随时段变化的线路设计的加密隧道代理。单二进制，客户端 + 服务端。
+
+```
+本地应用 / Clash 类客户端
+   │ SOCKS5 (127.0.0.1:10808)
+   ▼
+xu client
+   │ 单条 QUIC 连接 · TLS 1.3 · 每请求一条流（原生无队头阻塞）
+   │ PSK 1-RTT 认证 (HMAC + 时间窗 + nonce 防重放)
+   ▼
+xu server (UDP 4433, IPv4/IPv6 双栈)
+   │ TCP 拨号目标
+   ▼
+目标网站
+```
+
+## 特性
+
+- **零特权部署**：普通 UDP socket，无 root 抓包、无 Npcap/驱动、不改防火墙规则
+  （对比 FakeTCP 类方案），全新服务器一条命令装完
+- **真 TLS 1.3**（crypto/tls 标准实现）+ ALPN，PSK 认证防重放
+- **QUIC 多流复用**：每条 TCP 请求独立流，原生消除队头阻塞，断线惰性重连
+- **自适应拥塞控制 `cc: auto`（核心）**：BBR 带宽/RTT 模型自动探测线路容量
+  （随时段自动升降）+ 有界丢包补偿（近 5s ACK 率统计，窗口最多放大 2.5x，
+  pacing 仍由 BBR 控制防重传风暴）。早上线路好自动跑快，晚高峰丢包重自动补偿，
+  无需人工声明带宽
+- 可选 `bbr` / `brutal`（Hysteria 同款定速，需声明带宽）/ `cubic`
+- 大流控窗口（32MB/64MB）适配高 BDP 长肥管道
+- IPv4/IPv6 双栈，SOCKS5 入口，systemd 常驻，FlClash/Clash 系一键接入
+
+## 实测（真实跨境 IPv6 线路，RTT ~335ms，回程随机丢包）
+
+同一台服务器同一线路，三代拥塞控制演进：
+
+| 算法 | 单流 | 6 并发合计 | 服务器 CPU 峰值 |
+|---|---|---|---|
+| Cubic (quic-go 默认) | 25 KB/s | ~26 KB/s | — |
+| BBR | 656 KB/s | — | — |
+| Brutal@100Mbps | 3.5-5.4 MB/s | ~6 MB/s（含重传空转） | 87% |
+| Brutal@40Mbps | 1.0-1.7 MB/s | 3.9 MB/s | 33% |
+| **auto（默认）** | **1.75-1.80 MB/s 波动<3%** | **11.8 MB/s** | **13%** |
+
+干净线路（低 RTT 低丢包 VPS）：单流 12-24 MB/s，50MB 持续 26.9 MB/s。
+多路 1080p 直播（每路 ~1MB/s）在烂线路上稳定流畅。
+以上为本项目作者线路实测，非实验室基准，你的结果取决于线路。
+
+## 快速开始
+
+### 服务端（全新 Debian/Ubuntu 服务器）
+
+方式 A：本机一条命令（ssh 交互式输密码，不存凭据）：
+
+```bash
+./scripts/install-remote.sh <服务器IP> [--ssh-port 22] [--port 4433]
+```
+
+方式 B：把 `dist/` 二进制和 `scripts/deploy-server.sh` 拷到服务器后：
+
+```bash
+sudo ./deploy-server.sh                # 默认 auto 自适应 + 随机 PSK
+sudo ./deploy-server.sh --port 4433 --cc auto
+```
+
+脚本自动：安装二进制 → 生成随机 PSK → 写 `/etc/xu/server.yaml`(600) →
+systemd 常驻自启 → 放行本机防火墙 UDP 端口 → 打印 PSK 与客户端地址。
+**云服务器（AWS/GCP 等）还需在控制台安全组放行 UDP 端口。**
+
+### 客户端（Windows / Linux / macOS）
+
+```bash
+cp configs/client.example.yaml configs/client.yaml
+# 编辑: server 填服务器地址, psk 填部署输出的密钥
+./xu client -c configs/client.yaml     # Windows: xu.exe
+```
+
+验证：`curl -x socks5h://127.0.0.1:10808 https://api64.ipify.org`
+应返回服务器 IP。
+
+### Clash 系客户端（FlClash / Mihomo / Clash Verge）
+
+添加 SOCKS5 节点 `127.0.0.1:10808`（命名 xu），或用
+`configs/flclash-override.js` 脚本覆写自动追加节点。
+注意：当前版本仅转发 TCP，节点请关闭 UDP。
+
+## 拥塞控制选择
+
+| cc | 适用 | 说明 |
+|---|---|---|
+| `auto`（默认） | 所有线路，尤其丢包随时段变化 | BBR 自动探测 + 有界丢包补偿，免调参 |
+| `bbr` | 干净低丢包线路 | 标准 BBR，公平性好 |
+| `brutal` | 已知固定容量的烂线路 | 需 `up_mbps`/`down_mbps` 声明带宽，过高会重传风暴 |
+| `cubic` | 保守回退 | 高丢包下吞吐差 |
+
+## 构建
+
+```bash
+go build -trimpath -ldflags="-s -w" -o xu ./cmd/xu           # 本机
+GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/xu-linux-amd64 ./cmd/xu
+GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/xu-linux-arm64 ./cmd/xu
+go test ./... -count=1                                        # 单元 + 回环 E2E
+```
+
+依赖 Go ≥1.26；QUIC 基于 sagernet/quic-go 分支（支持自定义拥塞控制），
+BBR/Brutal 算法来自 sagernet/sing-quic（Hysteria/TUIC 同源）。
+国内网络建议 `go env -w GOPROXY=https://goproxy.cn,direct`。
+
+## 目录
+
+```
+cmd/xu/              入口 (client / server / gen-cert / version)
+internal/proto/      流内请求/响应线格式
+internal/auth/       PSK HMAC 1-RTT 认证 + 防重放
+internal/transport/  QUIC 封装 + auto 自适应拥塞控制 (auto_cc.go)
+internal/socks5/     SOCKS5 入口 (RFC 1928 CONNECT)
+internal/client/     会话管理 / 惰性重连
+internal/server/     监听 / 认证 / 拨号
+internal/config/     YAML 配置 (XU_PSK 环境变量覆盖)
+configs/             配置模板 + Clash 覆写脚本
+scripts/             一键部署 / 远程安装
+```
+
+## 路线图
+
+- [x] v0.1 QUIC 主通道 + SOCKS5 + PSK 认证
+- [x] v0.2 BBR / Brutal 可切换拥塞控制
+- [x] v0.3 auto 自适应拥塞控制（BBR + 有界丢包补偿）
+- [ ] UDP associate 转发
+- [ ] FEC 前向纠错（极端丢包 >50% 场景）
+- [ ] HTTP CONNECT 入口、真证书/ACME、0-RTT
+- [ ] FakeTCP/KCP 降级通道（UDP 被封锁场景）
+
+## 安全说明
+
+- PSK 只存于配置文件（服务端 600 权限）或环境变量 `XU_PSK`
+- 自签证书 + `insecure: true` 为起步配置；生产建议域名 + ACME 真证书
+- 本项目为原创实现，未复制 AGPL 代码；依赖库许可见 go.mod
+
+## License
+
+MIT

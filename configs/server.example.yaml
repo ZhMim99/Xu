@@ -1,0 +1,11 @@
+# xu 服务端配置模板（deploy-server.sh 会在 /etc/xu/server.yaml 生成实际配置）
+listen: "[::]:4433"        # IPv4+IPv6 双栈 UDP
+psk: "${XU_PSK}"           # 必填：随机长密钥，或用环境变量 XU_PSK 覆盖
+auth_window: 30
+dial_timeout: 10
+cc: auto                   # auto(推荐,自适应)/bbr/brutal(需 down_mbps)/cubic
+# cc: brutal 时声明下行带宽（贴合线路真实容量，过高会重传风暴）:
+# down_mbps: 40
+# 有域名和真实证书时启用（客户端即可 insecure: false）:
+# tls_cert: /etc/xu/cert.pem
+# tls_key: /etc/xu/key.pem
