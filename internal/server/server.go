@@ -93,7 +93,8 @@ func (s *Server) handleConn(ctx context.Context, conn *quic.Conn, fec bool) {
 	if err != nil {
 		return
 	}
-	stream.SetDeadline(time.Now().Add(10 * time.Second))
+	// 与客户端一致：高丢包线路的认证帧可能因重传超过 10 秒。
+	stream.SetDeadline(time.Now().Add(20 * time.Second))
 	status, verr := auth.Verify(stream, []byte(s.cfg.PSK), s.cfg.AuthWindowDur(), s.cache)
 	stream.Write([]byte{status})
 	if verr != nil {
@@ -201,16 +202,19 @@ func (s *Server) handleLegacyConn(ctx context.Context, conn *quic.Conn) {
 
 func (s *Server) handleRW(st io.ReadWriteCloser) {
 	defer st.Close()
-	if qs, ok := st.(*quic.Stream); ok {
-		qs.SetDeadline(time.Now().Add(10 * time.Second))
+	// prefixStream 也实现 SetDeadline；不能只断言 *quic.Stream，否则 auto
+	// 控制分流留下的 10 秒期限会泄漏到整条直播流并在约 10 秒后截断它。
+	ds, hasDeadline := st.(interface{ SetDeadline(time.Time) error })
+	if hasDeadline {
+		ds.SetDeadline(time.Now().Add(10 * time.Second))
 	}
 	cmd, addr, err := proto.ReadRequest(st)
 	if err != nil || cmd != proto.CmdConnect {
 		proto.WriteResponse(st, proto.StatusCmdNotSupported)
 		return
 	}
-	if qs, ok := st.(*quic.Stream); ok {
-		qs.SetDeadline(time.Time{})
+	if hasDeadline {
+		ds.SetDeadline(time.Time{})
 	}
 	target, err := net.DialTimeout("tcp", addr, s.cfg.DialTimeoutDur())
 	if err != nil {

@@ -14,19 +14,17 @@ import (
 const (
 	autoSampleEvery = 2 * time.Second
 	autoRiseAfter   = 10 * time.Second
-	autoFallAfter   = 60 * time.Second
 	autoHoldFor     = 2 * time.Minute
 	autoMinPackets  = 40
 	autoMinSent     = 40
 	autoMinLost     = 2
 	autoRiseLoss    = 0.02
-	autoFallLoss    = 0.008
 )
 
 type lossWindow struct {
 	sent, lost uint64
 	rtt        time.Duration
-	high, low  time.Duration
+	high       time.Duration
 	lastSwitch time.Time
 }
 
@@ -50,10 +48,11 @@ func (d *counterDelta) sample(sent, lost uint64) (uint64, uint64) {
 	return ds, dl
 }
 
-// next 只在双方都有足够样本时升降级；高/低阈值与保持时间防止来回切换。
+// next 只负责 QUIC→UDPFEC 升级。UDPFEC 下 QUIC 统计的是修复后的丢包，
+// 不能用于判断物理线路恢复，因此不提供自动降级。
 func (w *lossWindow) next(now time.Time, localSent, localLost uint64, localRTT time.Duration, peer proto.Metrics, fec bool) (wantFEC bool, ok bool) {
-	if localSent < autoMinSent || peer.Packets < autoMinPackets || localLost > localSent || peer.Lost > peer.Packets {
-		w.high, w.low = 0, 0
+	if fec || localSent < autoMinSent || peer.Packets < autoMinPackets || localLost > localSent || peer.Lost > peer.Packets {
+		w.high = 0
 		return fec, false
 	}
 	loss := math.Max(float64(localLost)/float64(localSent), float64(peer.Lost)/float64(peer.Packets))
@@ -62,25 +61,18 @@ func (w *lossWindow) next(now time.Time, localSent, localLost uint64, localRTT t
 		rtt = max(rtt, time.Duration(peer.RTTMillis)*time.Millisecond)
 	}
 	w.sent, w.lost, w.rtt = localSent+peer.Packets, localLost+peer.Lost, rtt
-	if !fec && loss >= autoRiseLoss && localLost+peer.Lost >= autoMinLost && rtt > 0 {
+	if loss >= autoRiseLoss && localLost+peer.Lost >= autoMinLost && rtt > 0 {
 		w.high += autoSampleEvery
-		w.low = 0
-	} else if fec && loss <= autoFallLoss {
-		w.low += autoSampleEvery
-		w.high = 0
 	} else {
-		w.high, w.low = 0, 0
+		w.high = 0
 	}
 	if now.Sub(w.lastSwitch) < autoHoldFor && !w.lastSwitch.IsZero() {
-		return fec, false
+		return false, false
 	}
-	if !fec && w.high >= autoRiseAfter {
+	if w.high >= autoRiseAfter {
 		return true, true
 	}
-	if fec && w.low >= autoFallAfter {
-		return false, true
-	}
-	return fec, false
+	return false, false
 }
 
 func report(ctx context.Context, conn *quic.Conn, m proto.Metrics) (proto.Metrics, error) {
@@ -116,16 +108,27 @@ func (c *Client) monitor(ctx context.Context, initial *quic.Conn, initialFEC boo
 	defer ticker.Stop()
 	probeTick := time.NewTicker(50 * time.Millisecond)
 	defer probeTick.Stop()
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-conn.Context().Done():
-				return
-			case <-probeTick.C:
-				_ = probe(conn, 1)
+	var stopProbe context.CancelFunc
+	startProbe := func() {
+		probeCtx, cancel := context.WithCancel(ctx)
+		stopProbe = cancel
+		go func() {
+			for {
+				select {
+				case <-probeCtx.Done():
+					return
+				case <-conn.Context().Done():
+					return
+				case <-probeTick.C:
+					_ = probe(conn, 1)
+				}
 			}
+		}()
+	}
+	startProbe()
+	defer func() {
+		if stopProbe != nil {
+			stopProbe()
 		}
 	}()
 	for {
@@ -148,6 +151,12 @@ func (c *Client) monitor(ctx context.Context, initial *quic.Conn, initialFEC boo
 		if peer.Packets == 0 {
 			continue
 		}
+		// UDPFEC 下 QUIC 看到的是“修复后”的丢包，不能据此判断物理线路已恢复；
+		// 降回 QUIC 会让高丢包线路周期性抖动。FEC 在干净线路会降为 0 修复包，
+		// 因此保持到会话失效，再由重连回到 QUIC 重新测量。
+		if fec {
+			continue
+		}
 		want, ok := window.next(time.Now(), local.Packets, local.Lost,
 			time.Duration(local.RTTMillis)*time.Millisecond, peer, fec)
 		if !ok || want == fec {
@@ -159,10 +168,13 @@ func (c *Client) monitor(ctx context.Context, initial *quic.Conn, initialFEC boo
 		}
 		log.Printf("xu auto: measured loss %.2f%%, RTT %s, negotiating %s",
 			100*float64(window.lost)/float64(max(window.sent, 1)), window.rtt, mode)
+		// 新会话握手期间停止旧 QUIC 探测，避免两条通道同时占用高丢包线路。
+		stopProbe()
 		next, err := c.negotiate(ctx, conn, want)
 		if err != nil {
+			startProbe()                   // 切换失败后继续测量，保持当前通道。
 			window.lastSwitch = time.Now() // 失败也退避，防止打摆子
-			window.high, window.low = 0, 0
+			window.high = 0
 			log.Printf("xu auto: switch to %s failed, keeping current transport: %v", mode, err)
 			continue
 		}
@@ -178,9 +190,9 @@ func (c *Client) monitor(ctx context.Context, initial *quic.Conn, initialFEC boo
 		c.mu.Unlock()
 		conn, fec = next, want
 		window.lastSwitch = time.Now()
-		window.high, window.low = 0, 0
+		window.high = 0
 		log.Printf("xu auto: transport=%s (old live streams stay connected)", mode)
-		go c.monitor(ctx, next, want, seq)
+		// FEC 会话不再持续探测；失效后的重连会回到 QUIC 并重新启动测量。
 		return
 	}
 }

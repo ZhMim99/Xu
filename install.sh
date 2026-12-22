@@ -11,7 +11,7 @@
 #   XU_PSK=xxx          指定 PSK（默认自动生成随机密钥）
 #   XU_CC=auto          拥塞控制 auto|bbr|brutal|cubic（默认 auto 自适应）
 #   XU_MBPS=40          cc=brutal 时的下行带宽声明
-#   XU_VER=v0.7.0       指定版本（默认最新 Release）
+#   XU_VER=v0.7.1       指定版本（默认最新 Release）
 #   XU_MIRROR=1         强制使用 GitHub 加速镜像下载
 #   XU_TRANSPORT=auto    传输通道 auto(默认)/quic/udpfec（仅手动锁定才需双端一致）
 #
@@ -152,7 +152,7 @@ if [[ -z "$VER" ]]; then
   fi
   if [[ -z "$VER" ]]; then
     die "无法查询最新版本（GitHub API 与网页均不可达）。
-  指定版本安装: XU_VER=v0.7.0 bash <(wget -qO- https://raw.githubusercontent.com/${REPO}/main/install.sh)
+  指定版本安装: XU_VER=v0.7.1 bash <(wget -qO- https://raw.githubusercontent.com/${REPO}/main/install.sh)
   或查看 https://github.com/${REPO}/releases 后手动指定 XU_VER"
   fi
 fi

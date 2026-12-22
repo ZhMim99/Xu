@@ -29,6 +29,8 @@ type Client struct {
 	mode   string // auto 模式下实际通道：quic / udpfec
 	fecCap bool   // 服务端 ALPN 已确认支持 udpfec
 	seq    uint64 // 每次新会话递增，拒绝旧监控覆盖重连后的状态
+
+	handshakeTimeout time.Duration
 }
 
 func New(cfg *config.Client) *Client {
@@ -36,7 +38,7 @@ func New(cfg *config.Client) *Client {
 	if mode == "" {
 		mode = "quic"
 	}
-	return &Client{cfg: cfg, mode: mode}
+	return &Client{cfg: cfg, mode: mode, handshakeTimeout: 15 * time.Second}
 }
 
 // session 返回可用的已认证 QUIC 连接，必要时重拨。
@@ -114,7 +116,9 @@ func (c *Client) connect(ctx context.Context, fec bool) (*quic.Conn, error) {
 }
 
 func (c *Client) connectMode(ctx context.Context, mode string, fec bool) (*quic.Conn, error) {
-	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	// 高丢包线路上的 QUIC 握手与认证重传可能超过 10 秒；过短会让自动升级反复失败。
+	const authTimeout = 20 * time.Second
+	dialCtx, cancel := context.WithTimeout(ctx, authTimeout)
 	defer cancel()
 	dial := transport.Dial
 	if fec {
@@ -130,7 +134,7 @@ func (c *Client) connectMode(ctx context.Context, mode string, fec bool) (*quic.
 		conn.CloseWithError(1, "auth stream")
 		return nil, fmt.Errorf("open auth stream: %w", err)
 	}
-	st.SetDeadline(time.Now().Add(10 * time.Second))
+	st.SetDeadline(time.Now().Add(authTimeout))
 	if err := auth.WriteAuth(st, []byte(c.cfg.PSK)); err != nil {
 		conn.CloseWithError(1, "auth write")
 		return nil, fmt.Errorf("auth write: %w", err)
@@ -149,64 +153,87 @@ func (c *Client) connectMode(ctx context.Context, mode string, fec bool) (*quic.
 	return conn, nil
 }
 
-// dial 通过隧道打开一条到 addr 的流。
+// dial 通过隧道打开一条到 addr 的流。CONNECT 握手失败时废弃当前会话并重试一次，
+// 避免“QUIC 连接仍存活、但新流永远没有响应”时把 SOCKS 请求永久卡死。
 func (c *Client) dial(ctx context.Context, addr string) (io.ReadWriteCloser, error) {
+	for attempt := 0; attempt < 2; attempt++ {
+		st, conn, err := c.openProxyStream(ctx)
+		if err != nil {
+			return nil, err
+		}
+		err = proto.WriteRequest(st, proto.CmdConnect, addr)
+		var status byte
+		if err == nil {
+			status, err = proto.ReadResponse(st)
+		}
+		if err != nil {
+			st.Close()
+			if attempt == 0 && c.resetSession(conn) {
+				log.Printf("xu tunnel: %s handshake failed on current session, reconnecting once: %v", addr, err)
+				continue
+			}
+			return nil, fmt.Errorf("tunnel handshake %s: %w", addr, err)
+		}
+		if qs, ok := st.(*quic.Stream); ok {
+			qs.SetDeadline(time.Time{})
+		}
+		if status != proto.StatusOK {
+			st.Close()
+			return nil, fmt.Errorf("remote dial %s failed (status %d)", addr, status)
+		}
+		return st, nil
+	}
+	return nil, fmt.Errorf("tunnel handshake %s: reconnect failed", addr)
+}
+
+func (c *Client) openProxyStream(ctx context.Context) (io.ReadWriteCloser, *quic.Conn, error) {
 	conn, err := c.session(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var st io.ReadWriteCloser
 	if c.cfg.Transport == "fec" {
 		c.mu.Lock()
 		mux := c.mux
 		c.mu.Unlock()
 		if mux == nil {
-			return nil, fmt.Errorf("fec mux not ready")
+			return nil, conn, fmt.Errorf("fec mux not ready")
 		}
 		ch, err := mux.Open()
-		if err != nil {
-			return nil, err
-		}
-		st = ch
-	} else {
-		qst, err := conn.OpenStreamSync(ctx)
-		if err != nil {
-			// 连接可能已失效：清缓存重试一次
-			c.mu.Lock()
-			if c.conn == conn {
-				c.conn = nil
-				c.mux = nil
-			}
-			c.mu.Unlock()
-			conn, err = c.session(ctx)
-			if err != nil {
-				return nil, err
-			}
-			qst, err = conn.OpenStreamSync(ctx)
-			if err != nil {
-				return nil, err
-			}
-		}
-		qst.SetDeadline(time.Now().Add(15 * time.Second))
-		st = qst
+		return ch, conn, err
 	}
-	if err := proto.WriteRequest(st, proto.CmdConnect, addr); err != nil {
-		st.Close()
-		return nil, err
-	}
-	status, err := proto.ReadResponse(st)
+	qst, err := conn.OpenStreamSync(ctx)
 	if err != nil {
-		st.Close()
-		return nil, err
+		if !c.resetSession(conn) {
+			return nil, conn, err
+		}
+		conn, err = c.session(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		qst, err = conn.OpenStreamSync(ctx)
+		if err != nil {
+			return nil, conn, err
+		}
 	}
-	if qs, ok := st.(*quic.Stream); ok {
-		qs.SetDeadline(time.Time{})
+	qst.SetDeadline(time.Now().Add(c.handshakeTimeout))
+	return qst, conn, nil
+}
+
+// resetSession 仅废弃仍是当前会话的连接，并让旧自动监控立即失效。
+func (c *Client) resetSession(conn *quic.Conn) bool {
+	c.mu.Lock()
+	if c.conn != conn {
+		c.mu.Unlock()
+		return false
 	}
-	if status != proto.StatusOK {
-		st.Close()
-		return nil, fmt.Errorf("remote dial %s failed (status %d)", addr, status)
+	c.conn, c.mux = nil, nil
+	c.seq++
+	if c.cfg.Transport == "auto" {
+		c.mode = "quic"
 	}
-	return st, nil
+	c.mu.Unlock()
+	conn.CloseWithError(1, "proxy stream unresponsive")
+	return true
 }
 
 // Run 启动本地 SOCKS5 入口，阻塞直到 ctx 结束。

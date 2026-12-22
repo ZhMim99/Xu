@@ -21,7 +21,7 @@ type demuxPacket = fecconn.DemuxPacket
 // 由 quic-go 自己按 Connection ID 管理连接，避免按客户端地址拆分会话。
 type demuxConn struct {
 	addr net.Addr
-	pc   *net.UDPConn
+	pc   net.PacketConn
 	in   chan demuxPacket
 	done chan struct{}
 }
@@ -40,11 +40,21 @@ func (c *demuxConn) LocalAddr() net.Addr                       { return c.addr }
 func (c *demuxConn) SetDeadline(t time.Time) error             { return c.pc.SetWriteDeadline(t) }
 func (c *demuxConn) SetReadDeadline(t time.Time) error         { return nil }
 func (c *demuxConn) SetWriteDeadline(t time.Time) error        { return c.pc.SetWriteDeadline(t) }
-func (c *demuxConn) SetReadBuffer(n int) error                 { return c.pc.SetReadBuffer(n) }
-func (c *demuxConn) SetWriteBuffer(n int) error                { return c.pc.SetWriteBuffer(n) }
+func (c *demuxConn) SetReadBuffer(n int) error {
+	if b, ok := c.pc.(interface{ SetReadBuffer(int) error }); ok {
+		return b.SetReadBuffer(n)
+	}
+	return nil
+}
+func (c *demuxConn) SetWriteBuffer(n int) error {
+	if b, ok := c.pc.(interface{ SetWriteBuffer(int) error }); ok {
+		return b.SetWriteBuffer(n)
+	}
+	return nil
+}
 
 type demuxListener struct {
-	pc      *net.UDPConn
+	pc      net.PacketConn
 	plain   *demuxConn
 	fec     *demuxConn
 	plainIn chan demuxPacket
@@ -56,7 +66,7 @@ type demuxListener struct {
 func (d *demuxListener) readLoop() {
 	buf := make([]byte, 65536)
 	for {
-		n, a, err := d.pc.ReadFromUDP(buf)
+		n, a, err := d.pc.ReadFrom(buf)
 		if err != nil {
 			d.Close()
 			return
@@ -102,6 +112,17 @@ func ListenAuto(addr string, tlsConf *tls.Config) (*AutoListener, error) {
 	if err != nil {
 		return nil, err
 	}
+	ln, err := ListenAutoConn(pc, tlsConf)
+	if err != nil {
+		pc.Close()
+		return nil, err
+	}
+	return ln, nil
+}
+
+// ListenAutoConn 与 ListenAuto 相同，但允许调用方注入 PacketConn。
+// 测试用它按方向丢包，同时保留每个回包的真实目标地址。
+func ListenAutoConn(pc net.PacketConn, tlsConf *tls.Config) (*AutoListener, error) {
 	d := &demuxListener{pc: pc, plainIn: make(chan demuxPacket, demuxQueue),
 		fecIn: make(chan demuxPacket, demuxQueue), done: make(chan struct{})}
 	d.plain = &demuxConn{addr: pc.LocalAddr(), pc: pc, in: d.plainIn, done: d.done}
@@ -109,15 +130,14 @@ func ListenAuto(addr string, tlsConf *tls.Config) (*AutoListener, error) {
 	fpc := fecconn.NewDemux(d.fec, d.fecIn)
 	pt, ft := &quic.Transport{Conn: d.plain}, &quic.Transport{Conn: fpc}
 	a := &AutoListener{demux: d}
+	var err error
 	a.Plain, err = pt.Listen(tlsConf, quicConfig())
 	if err != nil {
-		pc.Close()
 		return nil, err
 	}
 	a.FEC, err = ft.Listen(tlsConf, fecQUICConfig())
 	if err != nil {
 		a.Plain.Close()
-		pc.Close()
 		return nil, err
 	}
 	go d.readLoop()

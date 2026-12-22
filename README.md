@@ -29,7 +29,8 @@ xu server (UDP 4433, IPv4/IPv6 双栈)
   无需人工声明带宽
 - 可选 `bbr` / `brutal`（Hysteria 同款定速，需声明带宽）/ `cubic`
 - **自动传输协商 `transport: auto`（v0.7 默认）**：ALPN 双端能力协商，同 UDP 端口
-  同时接受 QUIC/UDPFEC；按双向增量丢包与 RTT 自动升级 FEC、线路恢复后降回 QUIC。
+  同时接受 QUIC/UDPFEC；按双向增量丢包与 RTT 自动升级 FEC，会话失效后回 QUIC
+  重新测量，避免用 FEC 修复后的统计误判线路恢复。
   新通道完成 TLS+PSK 认证并通过旧通道确认后才切换；旧服务端自动保持 QUIC
 - 大流控窗口（32MB/64MB）适配高 BDP 长肥管道
 - IPv4/IPv6 双栈，SOCKS5 入口，systemd 常驻，FlClash/Clash 系一键接入
@@ -69,7 +70,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ZhMim99/Xu/main/install.sh)
 安装 → 随机 PSK → systemd 常驻自启 → 放行本机防火墙 → 打印 PSK 与客户端配置。
 **默认 `cc: auto` + `transport: auto`**，新服务器无需预先判断该开 QUIC 还是 FEC。
 
-可选环境变量：`XU_PORT=4433 XU_CC=auto XU_TRANSPORT=auto XU_VER=v0.7.0 XU_MIRROR=1`，例如：
+可选环境变量：`XU_PORT=4433 XU_CC=auto XU_TRANSPORT=auto XU_VER=v0.7.1 XU_MIRROR=1`，例如：
 
 ```bash
 XU_PORT=8443 bash <(wget -qO- https://raw.githubusercontent.com/ZhMim99/Xu/main/install.sh)
@@ -173,9 +174,15 @@ scripts/             一键部署 / 远程安装
 - 每 2 秒通过已认证、加密的 QUIC 控制流交换双方累计统计，客户端使用窗口增量判断；
 - 低流量时每方向约 20 个 32 字节 QUIC DATAGRAM/秒用于轻量测量；
 - 任一方向各窗口丢包 ≥2%，累计连续 10 秒（且有足够发包/丢包样本）才升级 FEC；
-- 连续 60 秒丢包 ≤0.8% 才降回 QUIC；成功/失败切换后至少退避 2 分钟；
+- 升级后保持 FEC：此时 QUIC 统计的是修复后的丢包，不能代表物理线路已恢复；
+  FEC 在干净线路会降为 0 修复包，因此不据此自动降级，避免来回切换；
 - 新通道先完成 QUIC/TLS/PSK，再经旧通道发送明确确认；失败保持当前通道；
-- 已有直播流不主动关闭，新连接使用新通道；异常断线重连先回 QUIC 重新测量。
+- 已有直播流不主动关闭，新连接使用新通道；异常断线重连先回 QUIC 重新测量；
+- CONNECT 握手超时会废弃当前会话并重试一次，避免“连接存活但新流无响应”永久卡住。
+
+v0.7.1 修复了自动服务端把控制帧的 10 秒读取期限泄漏到普通代理流的问题。
+修复前，直播等长连接会在约 10 秒后被服务端截断；现已用三路连接存活 12 秒回归验证。
+同时把高丢包线路的双端认证期限提高到 20 秒，避免新 FEC 会话因重传超过 10 秒而升级失败。
 
 手动 `transport: quic` 或 `udpfec` 仍可锁定模式；锁定时双端必须一致。
 新装建议两端都用 `auto`。升级时一键脚本保留原有 transport，已有固定配置不会被改写。
@@ -209,7 +216,8 @@ Linux 真机对比：`sudo tools/netem-bench.sh ./xu`（netns + netem）。
 - [ ] UDP associate 转发
 - [x] v0.4-0.5 FEC 初版（已废弃，设计缺陷）
 - [x] v0.6 FEC 重构为 QUIC 下层 PacketConn（transport: udpfec，20% 丢包 3.9x）
-- [x] v0.7 transport:auto 双端协商、同端口双协议、丢包驱动升降级与安全回退
+- [x] v0.7 transport:auto 双端协商、同端口双协议、丢包驱动升级与安全回退
+- [x] v0.7.1 修复 auto 长连接 10 秒期限泄漏，增加坏会话重试
 - [ ] HTTP CONNECT 入口、真证书/ACME、0-RTT
 - [ ] FakeTCP/KCP 降级通道（UDP 被封锁场景）
 
