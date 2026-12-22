@@ -114,8 +114,10 @@ powershell -NoProfile -Command "$ProgressPreference='SilentlyContinue'; Expand-A
 if errorlevel 1 goto :err_extract
 set "NEW_EXE="
 for /r "%WORK%\x" %%F in (xu.exe) do if not defined NEW_EXE if exist "%%~fF" set "NEW_EXE=%%~fF"
+rem 兼容 v0.7.0 首包误用的平台文件名；新包统一使用 xu.exe
+for /r "%WORK%\x" %%F in (xu-windows-amd64.exe) do if not defined NEW_EXE if exist "%%~fF" set "NEW_EXE=%%~fF"
 if defined NEW_EXE goto :extract_ok
-echo [错误] 压缩包中未找到 xu.exe，已中止（旧版本未动）。
+echo [错误] 压缩包中未找到 xu.exe 或 xu-windows-amd64.exe，已中止（旧版本未动）。
 goto :err_extract
 
 :extract_ok
@@ -136,7 +138,7 @@ if /i "!OLD_VER!"=="!NEW_VER!" (
 echo [4/6] 停止客户端、备份并替换...
 %SystemRoot%\System32\taskkill.exe /IM "%EXE_NAME%" /F >nul 2>&1
 for /l %%I in (1,1,10) do (
-    %SystemRoot%\System32\tasklist.exe /FI "IMAGENAME eq %EXE_NAME%" 2>nul | %SystemRoot%\System32\find.exe /I "%EXE_NAME%" >nul
+    %SystemRoot%\System32\tasklist.exe /NH 2>nul | %SystemRoot%\System32\find.exe /I "%EXE_NAME%" >nul
     if errorlevel 1 goto :stopped
     %SystemRoot%\System32\timeout.exe /t 1 /nobreak >nul
 )
@@ -210,8 +212,10 @@ for %%F in ("%APP_DIR%\configs\client-*.yaml") do (
     )
 )
 rem 注册开机自启计划任务并立即启动看门狗（幂等）
-schtasks /Create /TN "XuWatchdog" /TR "wscript.exe //B \"%APP_DIR%\xu-start-hidden.vbs\"" /SC ONLOGON /RL LIMITED /F >nul 2>&1
-schtasks /Run /TN "XuWatchdog" >nul 2>&1
+%SystemRoot%\System32\schtasks.exe /Create /TN "XuWatchdog" /TR "wscript.exe //B \"%APP_DIR%\xu-start-hidden.vbs\"" /SC ONLOGON /RL LIMITED /F >nul 2>&1
+%SystemRoot%\System32\schtasks.exe /Run /TN "XuWatchdog" >nul 2>&1
+rem 某些非交互环境不会立即运行计划任务，直接启动同一隐藏入口兜底
+%SystemRoot%\System32\wscript.exe //B "%APP_DIR%\xu-start-hidden.vbs"
 if "!START_COUNT!"=="0" (
     echo [错误] 没有可启动的配置（均含占位符）。
     set "RC=1"
@@ -220,7 +224,7 @@ if "!START_COUNT!"=="0" (
 set "STARTED=0"
 for /l %%I in (1,1,15) do (
     if "!STARTED!"=="0" (
-        %SystemRoot%\System32\tasklist.exe /FI "IMAGENAME eq %EXE_NAME%" 2>nul | %SystemRoot%\System32\find.exe /I "%EXE_NAME%" >nul
+        %SystemRoot%\System32\tasklist.exe /NH 2>nul | %SystemRoot%\System32\find.exe /I "%EXE_NAME%" >nul
         if not errorlevel 1 set "STARTED=1"
         if "!STARTED!"=="0" %SystemRoot%\System32\timeout.exe /t 1 /nobreak >nul
     )
@@ -229,7 +233,7 @@ if "!STARTED!"=="0" goto :rollback
 
 echo.
 echo [OK] 客户端已更新并启动：!NEW_VER!
-%SystemRoot%\System32\tasklist.exe /FI "IMAGENAME eq %EXE_NAME%" | %SystemRoot%\System32\find.exe /I "%EXE_NAME%"
+%SystemRoot%\System32\tasklist.exe /NH | %SystemRoot%\System32\find.exe /I "%EXE_NAME%"
 echo.
 echo FlClash 导入 configs\flclash-xu.yaml 即可使用（配置页 + - 文件）。
 set "RC=0"
@@ -317,7 +321,7 @@ for %%F in ("%APP_DIR%\configs\client-*.yaml") do (
 set "RB_OK=0"
 for /l %%I in (1,1,15) do (
     if "!RB_OK!"=="0" (
-        %SystemRoot%\System32\tasklist.exe /FI "IMAGENAME eq %EXE_NAME%" 2>nul | %SystemRoot%\System32\find.exe /I "%EXE_NAME%" >nul
+        %SystemRoot%\System32\tasklist.exe /NH 2>nul | %SystemRoot%\System32\find.exe /I "%EXE_NAME%" >nul
         if not errorlevel 1 set "RB_OK=1"
         if "!RB_OK!"=="0" %SystemRoot%\System32\timeout.exe /t 1 /nobreak >nul
     )
