@@ -49,6 +49,9 @@ xu server (UDP 4433, IPv4/IPv6 双栈)
 
 ## 快速开始
 
+**免编译**：从 [Releases](https://github.com/ZhMim99/Xu/releases/latest) 下载对应平台压缩包
+（Windows / Linux amd64/arm64 / macOS，附 SHA256SUMS）。
+
 ### 服务端（全新 Debian/Ubuntu 服务器）
 
 方式 A：本机一条命令（ssh 交互式输密码，不存凭据）：
