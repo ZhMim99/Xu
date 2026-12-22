@@ -34,3 +34,8 @@ xu*.exe~
 # 用户个人配置与杂项
 flclash-xu.yaml
 nul
+
+# 运行时产物
+backup/
+logs/
+update/
