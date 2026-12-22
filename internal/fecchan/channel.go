@@ -31,7 +31,7 @@ const (
 const (
 	blockPayload = 1000 // 每块应用数据字节
 	fecK         = 4    // 数据分片
-	fecM         = 3    // 修复分片（1+3；40% 丢包全丢概率 ~2.6%）
+	fecM         = 1    // 修复分片（1+1；50% 开销，重丢包靠 NACK 1+5 补）
 	maxBlockBuf  = 16384 // 接收乱序缓存块数
 )
 
@@ -136,7 +136,7 @@ func newChannel(parent context.Context, conn DatagramConn) *Channel {
 	}
 	c.readCond = sync.NewCond(&c.recvMu)
 	c.ackCond = sync.NewCond(&c.sendMu)
-	c.rateBps = 1024 * 1024 // 起步 1MB/s，按 ACK/NACK 自适应
+	c.rateBps = 2 * 1024 * 1024 // 起步 2MB/s 线上速率，按 ACK/NACK 自适应
 	c.tokens = 32 * 1024
 	c.lastFill = time.Now()
 	c.rttEst = 300 * time.Millisecond
@@ -349,7 +349,7 @@ func (c *Channel) onAck(upto uint64) {
 			delete(c.sendTime, upto-1)
 		}
 		// 加性增：每 ACK 提升 ~1 块/RTT 的速率
-		c.rateBps += float64(acked*blockPayload) / c.rttEst.Seconds()
+		c.rateBps += float64(acked*1200) / c.rttEst.Seconds() // 每 RTT 涨 ~1 MTU 线上速率
 		if c.rateBps > 12*1024*1024 { // 上限 12MB/s（含冗余）
 			c.rateBps = 12 * 1024 * 1024
 		}
