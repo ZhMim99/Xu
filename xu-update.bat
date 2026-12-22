@@ -183,6 +183,7 @@ if exist "%APP_DIR%\configs\client.example.yaml" (
         echo socks5: "127.0.0.1:10808"
         echo auth_window: 30
         echo cc: auto
+        echo transport: auto
     )
     echo   [提示] 已生成 configs\client-default.yaml，请编辑 server 与 psk 后重跑本脚本。
 )

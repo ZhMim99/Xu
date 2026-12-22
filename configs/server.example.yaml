@@ -4,7 +4,7 @@ psk: "${XU_PSK}"           # 必填：随机长密钥，或用环境变量 XU_PS
 auth_window: 30
 dial_timeout: 10
 cc: auto                   # auto(推荐,自适应)/bbr/brutal(需 down_mbps)/cubic
-# transport: fec           # 高丢包线路启用 FEC 数据报通道（客户端配置）
+transport: auto             # 同端口支持 QUIC+UDPFEC，自动客户端按实测丢包切换
 # cc: brutal 时声明下行带宽（贴合线路真实容量，过高会重传风暴）:
 # down_mbps: 40
 # 有域名和真实证书时启用（客户端即可 insecure: false）:

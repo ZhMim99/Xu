@@ -23,23 +23,23 @@ type Client struct {
 	AuthWindow int    `yaml:"auth_window"` // 秒，默认 30
 	CC         string `yaml:"cc"`          // 拥塞控制: bbr(默认)/cubic/brutal
 	UpMbps     int    `yaml:"up_mbps"`     // brutal: 本端发送带宽 Mbps（客户端=上行）
-	Transport  string `yaml:"transport"`   // quic(默认)/fec(数据报+FEC，抗高丢包)
+	Transport  string `yaml:"transport"`   // quic(缺省兼容)/auto(新配置默认)/udpfec
 }
 
 type Server struct {
-	Listen     string `yaml:"listen"`      // 默认 "[::]:4433" (双栈)
-	PSK        string `yaml:"psk"`
-	TLSCert    string `yaml:"tls_cert"`    // PEM 证书路径；空则自签
-	TLSKey     string `yaml:"tls_key"`     // PEM 私钥路径
-	AuthWindow int    `yaml:"auth_window"`
-	DialTimeout int   `yaml:"dial_timeout"` // 目标拨号超时秒数，默认 10
+	Listen      string `yaml:"listen"` // 默认 "[::]:4433" (双栈)
+	PSK         string `yaml:"psk"`
+	TLSCert     string `yaml:"tls_cert"` // PEM 证书路径；空则自签
+	TLSKey      string `yaml:"tls_key"`  // PEM 私钥路径
+	AuthWindow  int    `yaml:"auth_window"`
+	DialTimeout int    `yaml:"dial_timeout"` // 目标拨号超时秒数，默认 10
 	CC          string `yaml:"cc"`           // 拥塞控制: bbr(默认)/cubic/brutal
-	DownMbps    int   `yaml:"down_mbps"`     // brutal: 服务端发送(下行)带宽 Mbps
-	Transport   string `yaml:"transport"`    // quic(默认)/fec；服务端两种同时支持
+	DownMbps    int    `yaml:"down_mbps"`    // brutal: 服务端发送(下行)带宽 Mbps
+	Transport   string `yaml:"transport"`    // quic(缺省兼容)/auto(新配置默认)/udpfec
 }
 
 func LoadClient(path string) (*Client, error) {
-	c := &Client{SOCKS5: "127.0.0.1:10808", AuthWindow: 30, CC: "auto"}
+	c := &Client{SOCKS5: "127.0.0.1:10808", AuthWindow: 30, CC: "auto", Transport: "quic"}
 	if err := loadYAML(path, c); err != nil {
 		return nil, err
 	}
@@ -49,11 +49,14 @@ func LoadClient(path string) (*Client, error) {
 	if c.Server == "" || c.PSK == "" {
 		return nil, fmt.Errorf("config: client 需要 server 与 psk（psk 可用环境变量 XU_PSK）")
 	}
+	if err := validateTransport(c.Transport); err != nil {
+		return nil, err
+	}
 	return c, nil
 }
 
 func LoadServer(path string) (*Server, error) {
-	s := &Server{Listen: "[::]:4433", AuthWindow: 30, DialTimeout: 10, CC: "auto"}
+	s := &Server{Listen: "[::]:4433", AuthWindow: 30, DialTimeout: 10, CC: "auto", Transport: "quic"}
 	if err := loadYAML(path, s); err != nil {
 		return nil, err
 	}
@@ -63,7 +66,21 @@ func LoadServer(path string) (*Server, error) {
 	if s.PSK == "" {
 		return nil, fmt.Errorf("config: server 需要 psk（可用环境变量 XU_PSK）")
 	}
+	if err := validateTransport(s.Transport); err != nil {
+		return nil, err
+	}
 	return s, nil
+}
+
+func validateTransport(mode string) error {
+	switch mode {
+	case "auto", "quic", "udpfec":
+		return nil
+	case "fec":
+		return fmt.Errorf("config: transport=fec 已废弃，请使用 auto 或 udpfec")
+	default:
+		return fmt.Errorf("config: 未知 transport %q（支持 auto|quic|udpfec）", mode)
+	}
 }
 
 func loadYAML(path string, out any) error {

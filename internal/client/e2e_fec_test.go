@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/rand"
 	"io"
-	"net"
 	"testing"
 	"time"
 
@@ -14,12 +13,12 @@ import (
 	"xu/internal/socks5"
 )
 
-// TestE2EFEC 走真实 QUIC datagram + FEC 通道的端到端回显。
+// TestE2EFEC 走真实 QUIC-over-UDPFEC 通道的端到端回显。
 func TestE2EFEC(t *testing.T) {
 	echo := startEcho(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	scfg := &config.Server{Listen: "127.0.0.1:0", PSK: "fec-e2e", AuthWindow: 30, DialTimeout: 5}
+	scfg := &config.Server{Listen: "127.0.0.1:0", PSK: "fec-e2e", AuthWindow: 30, DialTimeout: 5, Transport: "udpfec"}
 	s := server.New(scfg)
 	ln, err := s.Listen()
 	if err != nil {
@@ -27,7 +26,7 @@ func TestE2EFEC(t *testing.T) {
 	}
 	go s.Serve(ctx, ln)
 
-	ccfg := &config.Client{Server: ln.Addr().String(), PSK: "fec-e2e", SNI: "xu", Insecure: true, AuthWindow: 30, Transport: "fec"}
+	ccfg := &config.Client{Server: ln.Addr().String(), PSK: "fec-e2e", SNI: "xu", Insecure: true, AuthWindow: 30, Transport: "udpfec"}
 	c := New(ccfg)
 	sln, err := socks5.Listen("127.0.0.1:0", func(addr string) (io.ReadWriteCloser, error) {
 		return c.dial(ctx, addr)
@@ -50,12 +49,11 @@ func TestE2EFEC(t *testing.T) {
 	if !bytes.Equal(payload, got) {
 		t.Fatal("fec e2e mismatch")
 	}
-	// 确认走的是 fec mux
+	// 确认实际通道是 QUIC 下方的 udpfec，而非废弃 DATAGRAM mux。
 	c.mu.Lock()
 	hasMux := c.mux != nil
 	c.mu.Unlock()
-	if !hasMux {
-		t.Fatal("expected fec mux active")
+	if hasMux {
+		t.Fatal("deprecated fec mux must not be active")
 	}
-	_ = net.Dialer{}
 }

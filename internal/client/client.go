@@ -13,8 +13,8 @@ import (
 	"github.com/sagernet/quic-go"
 
 	"xu/internal/auth"
-	"xu/internal/fecmux"
 	"xu/internal/config"
+	"xu/internal/fecmux"
 	"xu/internal/proto"
 	"xu/internal/socks5"
 	"xu/internal/transport"
@@ -23,12 +23,21 @@ import (
 type Client struct {
 	cfg *config.Client
 
-	mu   sync.Mutex
-	conn *quic.Conn
-	mux  *fecmux.Mux
+	mu     sync.Mutex
+	conn   *quic.Conn
+	mux    *fecmux.Mux
+	mode   string // auto 模式下实际通道：quic / udpfec
+	fecCap bool   // 服务端 ALPN 已确认支持 udpfec
+	seq    uint64 // 每次新会话递增，拒绝旧监控覆盖重连后的状态
 }
 
-func New(cfg *config.Client) *Client { return &Client{cfg: cfg} }
+func New(cfg *config.Client) *Client {
+	mode := cfg.Transport
+	if mode == "" {
+		mode = "quic"
+	}
+	return &Client{cfg: cfg, mode: mode}
+}
 
 // session 返回可用的已认证 QUIC 连接，必要时重拨。
 func (c *Client) session(ctx context.Context) (*quic.Conn, error) {
@@ -40,16 +49,78 @@ func (c *Client) session(ctx context.Context) (*quic.Conn, error) {
 			c.conn = nil
 			c.mux = nil
 		default:
-			return c.conn, nil
+			if c.cfg.Transport == "auto" && !transport.NegotiatedAuto(c.conn) {
+				return c.conn, nil
+			}
+			select {
+			case <-time.After(10 * time.Millisecond):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			if c.conn != nil {
+				select {
+				case <-c.conn.Context().Done():
+				default:
+					return c.conn, nil
+				}
+			}
 		}
 	}
+	if c.cfg.Transport == "auto" {
+		if err := c.autoSessionLocked(ctx); err != nil {
+			return nil, err
+		}
+		return c.conn, nil
+	}
+	conn, err := c.connect(ctx, c.cfg.Transport == "udpfec")
+	if err != nil {
+		return nil, err
+	}
+	c.conn = conn
+	if c.cfg.Transport == "fec" {
+		c.mux = fecmux.NewOverQUIC(ctx, conn, true)
+		log.Printf("xu client transport=fec (deprecated datagram+FEC)")
+	}
+	return conn, nil
+}
+
+func (c *Client) autoSessionLocked(ctx context.Context) error {
+	// 重连先回到 QUIC：快速、兼容，且能重新确认服务端能力。
+	conn, err := c.connectMode(ctx, "auto", false)
+	if err != nil {
+		return err
+	}
+	return c.activateAuto(ctx, conn)
+}
+
+func (c *Client) activateAuto(ctx context.Context, conn *quic.Conn) error {
+	c.seq++
+	c.conn, c.mode, c.fecCap = conn, "quic", transport.NegotiatedAuto(conn)
+	if !c.fecCap {
+		log.Printf("xu auto: server negotiated legacy ALPN; staying on quic")
+	} else {
+		log.Printf("xu auto: server supports quic+udpfec; measuring live traffic")
+		go c.monitor(ctx, conn, false, c.seq)
+	}
+	return nil
+}
+
+func (c *Client) connect(ctx context.Context, fec bool) (*quic.Conn, error) {
+	mode := c.cfg.Transport
+	if fec {
+		mode = "auto" // 用 ALPNAuto 验证自动服务端，旧服务端不会误入 FEC。
+	}
+	return c.connectMode(ctx, mode, fec)
+}
+
+func (c *Client) connectMode(ctx context.Context, mode string, fec bool) (*quic.Conn, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	dial := transport.Dial
-	if c.cfg.Transport == "udpfec" {
+	if fec {
 		dial = transport.DialFEC
 	}
-	conn, err := dial(dialCtx, c.cfg.Server, transport.ClientTLS(c.cfg.SNI, c.cfg.Insecure))
+	conn, err := dial(dialCtx, c.cfg.Server, transport.ClientTLS(c.cfg.SNI, c.cfg.Insecure, mode))
 	if err != nil {
 		return nil, fmt.Errorf("dial server: %w", err)
 	}
@@ -74,13 +145,7 @@ func (c *Client) session(ctx context.Context) (*quic.Conn, error) {
 		conn.CloseWithError(1, "auth denied")
 		return nil, fmt.Errorf("server rejected auth (code %d): 检查 psk/时钟偏差", resp[0])
 	}
-	st.SetDeadline(time.Time{})
-	log.Printf("xu client connected to %s (authenticated)", c.cfg.Server)
-	c.conn = conn
-	if c.cfg.Transport == "fec" {
-		c.mux = fecmux.NewOverQUIC(ctx, conn, true)
-		log.Printf("xu client transport=fec (datagram+FEC)")
-	}
+	log.Printf("xu client connected to %s (authenticated, transport=%s)", c.cfg.Server, map[bool]string{true: "udpfec", false: "quic"}[fec])
 	return conn, nil
 }
 
@@ -153,7 +218,7 @@ func (c *Client) Run(ctx context.Context) error {
 		return err
 	}
 	defer ln.Close()
-	log.Printf("xu client SOCKS5 listening on %s → %s", c.cfg.SOCKS5, c.cfg.Server)
+	log.Printf("xu client SOCKS5 listening on %s → %s (transport: %s)", c.cfg.SOCKS5, c.cfg.Server, c.cfg.Transport)
 	if _, err := c.session(ctx); err != nil {
 		log.Printf("warning: initial connect failed (将在首个请求时重试): %v", err)
 	}

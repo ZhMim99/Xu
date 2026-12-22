@@ -24,7 +24,21 @@ import (
 	"xu/internal/fecconn"
 )
 
-const ALPN = "xu"
+const (
+	ALPN     = "xu"      // v0.6：纯 QUIC 或纯 FEC，由两端配置决定
+	ALPNAuto = "xu-auto" // v0.7：服务端同端口支持 QUIC/FEC，客户端可自动切换
+)
+
+func autoALPN(mode string) []string {
+	if mode == "auto" {
+		return []string{ALPNAuto, ALPN}
+	}
+	return []string{ALPN}
+}
+
+func NegotiatedAuto(conn *quic.Conn) bool {
+	return conn.ConnectionState().TLS.NegotiatedProtocol == ALPNAuto
+}
 
 func quicConfig() *quic.Config {
 	return &quic.Config{
@@ -71,20 +85,29 @@ func GenerateSelfSigned(hosts ...string) (tls.Certificate, error) {
 }
 
 // ServerTLS 构造服务端 TLS 配置。
-func ServerTLS(cert tls.Certificate) *tls.Config {
+func ServerTLS(cert tls.Certificate, modes ...string) *tls.Config {
+	protos := []string{ALPN}
+	if len(modes) > 0 && modes[0] == "auto" {
+		protos = []string{ALPNAuto, ALPN}
+	}
 	return &tls.Config{
 		Certificates: []tls.Certificate{cert},
-		NextProtos:   []string{ALPN},
+		NextProtos:   protos,
 		MinVersion:   tls.VersionTLS13,
 	}
 }
 
 // ClientTLS 构造客户端 TLS 配置。insecure 用于自签证书测试。
-func ClientTLS(serverName string, insecure bool) *tls.Config {
+// auto 把 ALPNAuto 放在前面；旧服务端会协商 ALPN，禁用 FEC 切换。
+func ClientTLS(serverName string, insecure bool, modes ...string) *tls.Config {
+	mode := ""
+	if len(modes) > 0 {
+		mode = modes[0]
+	}
 	return &tls.Config{
 		ServerName:         serverName,
 		InsecureSkipVerify: insecure, //nolint:gosec // 显式配置项，生产建议真证书
-		NextProtos:         []string{ALPN},
+		NextProtos:         autoALPN(mode),
 		MinVersion:         tls.VersionTLS13,
 	}
 }

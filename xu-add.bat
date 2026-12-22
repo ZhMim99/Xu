@@ -76,6 +76,7 @@ if not exist "%APP_DIR%\configs" mkdir "%APP_DIR%\configs" >nul 2>&1
     echo socks5: "127.0.0.1:%PORT%"
     echo auth_window: 30
     echo cc: auto
+    echo transport: auto
 )
 echo [1/3] ÒÑÉú³É configs\client-%NAME%.yaml
 

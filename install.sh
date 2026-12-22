@@ -11,9 +11,9 @@
 #   XU_PSK=xxx          指定 PSK（默认自动生成随机密钥）
 #   XU_CC=auto          拥塞控制 auto|bbr|brutal|cubic（默认 auto 自适应）
 #   XU_MBPS=40          cc=brutal 时的下行带宽声明
-#   XU_VER=v0.3.0       指定版本（默认最新 Release）
+#   XU_VER=v0.7.0       指定版本（默认最新 Release）
 #   XU_MIRROR=1         强制使用 GitHub 加速镜像下载
-#   XU_TRANSPORT=udpfec 传输通道 quic(默认)/udpfec(FEC,双端需一致)
+#   XU_TRANSPORT=auto    传输通道 auto(默认)/quic/udpfec（仅手动锁定才需双端一致）
 #
 # 其他子命令:
 #   ... install.sh version     显示已装版本并对比最新版（提示是否需升级）
@@ -33,7 +33,7 @@ MBPS="${XU_MBPS:-0}"
 VER="${XU_VER:-}"
 PSK="${XU_PSK:-}"
 MIRROR="${XU_MIRROR:-0}"
-TRANSPORT="${XU_TRANSPORT:-}"
+TRANSPORT="${XU_TRANSPORT:-auto}"
 
 RED='\033[31m'; GREEN='\033[32m'; YELLOW='\033[33m'; PLAIN='\033[0m'
 info(){ echo -e "${GREEN}[xu]${PLAIN} $*"; }
@@ -100,7 +100,7 @@ case "$ARCH" in
   *) die "不支持的架构: $ARCH";;
 esac
 case "$CC" in auto|bbr|brutal|cubic) ;; *) die "XU_CC 仅支持 auto|bbr|brutal|cubic";; esac
-if [[ -n "$TRANSPORT" ]]; then case "$TRANSPORT" in quic|udpfec) ;; *) die "XU_TRANSPORT 仅支持 quic|udpfec";; esac; fi
+case "$TRANSPORT" in auto|quic|udpfec) ;; *) die "XU_TRANSPORT 仅支持 auto|quic|udpfec";; esac
 [[ "$CC" == "brutal" && "$MBPS" -le 0 ]] && die "cc=brutal 需设置 XU_MBPS（建议默认 auto）"
 
 # 下载工具
@@ -152,11 +152,11 @@ if [[ -z "$VER" ]]; then
   fi
   if [[ -z "$VER" ]]; then
     die "无法查询最新版本（GitHub API 与网页均不可达）。
-  指定版本安装: XU_VER=v0.4.0 bash <(wget -qO- https://raw.githubusercontent.com/${REPO}/main/install.sh)
+  指定版本安装: XU_VER=v0.7.0 bash <(wget -qO- https://raw.githubusercontent.com/${REPO}/main/install.sh)
   或查看 https://github.com/${REPO}/releases 后手动指定 XU_VER"
   fi
 fi
-info "版本: ${VER}  架构: linux/${ARCH}  拥塞控制: ${CC}"
+info "版本: ${VER}  架构: linux/${ARCH}  拥塞控制: ${CC}  传输: ${TRANSPORT}"
 
 # ---------- 下载（直连失败自动切换加速镜像；显式容错，任何失败都有提示） ----------
 TMP="$(mktemp -d)"
@@ -246,7 +246,7 @@ umask 077
   echo "dial_timeout: 10"
   echo "cc: ${CC}"
   [[ "$CC" == "brutal" ]] && echo "down_mbps: ${MBPS}"
-  [[ -n "${TRANSPORT:-}" ]] && echo "transport: ${TRANSPORT}"
+  echo "transport: ${TRANSPORT}"
 } > /etc/xu/server.yaml
 
 cat > /etc/systemd/system/xu.service <<'EOF'
@@ -295,7 +295,7 @@ V6=$(fetch_text "https://api64.ipify.org" 2>/dev/null || true)
 
 echo
 echo -e "${GREEN}================ Xu 安装完成 ================${PLAIN}"
-echo "版本: ${VER}   监听: [::]:${PORT}/udp (双栈)   拥塞控制: ${CC}"
+echo "版本: ${VER}   监听: [::]:${PORT}/udp (双栈)   拥塞控制: ${CC}   传输: ${TRANSPORT}"
 echo
 echo -e "${YELLOW}PSK: ${PSK}${PLAIN}"
 [[ -n "$V4" ]] && echo "客户端 server 填: ${V4}:${PORT}"
@@ -308,6 +308,7 @@ echo "  sni: \"xu\""
 echo "  insecure: true"
 echo "  socks5: \"127.0.0.1:10808\""
 echo "  cc: auto"
+echo "  transport: auto"
 echo
 warn "云服务器（AWS/GCP/甲骨文等）请在控制台安全组放行 UDP ${PORT}"
 echo "查版本/升级: bash <(wget -qO- https://raw.githubusercontent.com/${REPO}/main/install.sh) version"

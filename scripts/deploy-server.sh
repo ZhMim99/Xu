@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # xu 服务端一键部署（Debian/Ubuntu，root 运行，全新服务器开箱即用）
-# 用法: ./deploy-server.sh [--port 4433] [--psk <密钥>] [--cc auto|bbr|brutal|cubic] [--mbps N]
-# 默认 cc=auto：自动探测线路带宽并随丢包/时段自适应，无需人工调参。
+# 用法: ./deploy-server.sh [--port 4433] [--psk <密钥>] [--cc auto|bbr|brutal|cubic] [--mbps N] [--transport auto|quic|udpfec]
+# 默认 cc=auto + transport=auto：自动拥塞控制，并按双向实测丢包协商 QUIC/FEC。
 # 不传 --psk 时自动生成随机密钥；密钥只写入 /etc/xu/server.yaml (600)。
 set -euo pipefail
 
@@ -9,16 +9,19 @@ PORT=4433
 PSK="${XU_PSK:-}"
 CC=auto
 MBPS=0
+TRANSPORT="${XU_TRANSPORT:-auto}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --port) PORT="$2"; shift 2;;
     --psk) PSK="$2"; shift 2;;
     --cc) CC="$2"; shift 2;;
     --mbps) MBPS="$2"; shift 2;;
+    --transport) TRANSPORT="$2"; shift 2;;
     *) echo "未知参数: $1"; exit 2;;
   esac
 done
 case "$CC" in auto|bbr|brutal|cubic) ;; *) echo "--cc 仅支持 auto|bbr|brutal|cubic"; exit 2;; esac
+case "$TRANSPORT" in auto|quic|udpfec) ;; *) echo "--transport 仅支持 auto|quic|udpfec"; exit 2;; esac
 if [[ "$CC" == "brutal" && "$MBPS" -le 0 ]]; then
   echo "--cc brutal 需要 --mbps 声明下行带宽（建议先用默认 auto）"; exit 2
 fi
@@ -43,6 +46,8 @@ fi
 
 if [[ -f /etc/xu/server.yaml ]]; then
   cp /etc/xu/server.yaml "/etc/xu/server.yaml.bak.$(date +%s)"
+  [[ -z "${XU_PSK:-}" ]] && PSK="$(grep '^psk:' /etc/xu/server.yaml | head -1 | sed 's/^psk: *"\(.*\)"/\1/' || true)"
+  [[ -z "${XU_TRANSPORT:-}" ]] && TRANSPORT="$(grep '^transport:' /etc/xu/server.yaml | head -1 | awk '{print $2}' || true)" && TRANSPORT="${TRANSPORT:-auto}"
 fi
 umask 077
 {
@@ -51,6 +56,7 @@ umask 077
   echo "auth_window: 30"
   echo "dial_timeout: 10"
   echo "cc: ${CC}"
+  echo "transport: ${TRANSPORT}"
   [[ "$CC" == "brutal" ]] && echo "down_mbps: ${MBPS}"
 } > /etc/xu/server.yaml
 
@@ -92,7 +98,7 @@ V4=$(curl -4 -s --max-time 5 https://api.ipify.org 2>/dev/null || true)
 V6=$(curl -6 -s --max-time 5 https://api64.ipify.org 2>/dev/null || true)
 echo
 echo "================ 部署完成 ================"
-echo "监听: [::]:${PORT}/udp (IPv4+IPv6 双栈)  拥塞控制: ${CC}"
+echo "监听: [::]:${PORT}/udp (IPv4+IPv6 双栈)  拥塞控制: ${CC}  传输: ${TRANSPORT}"
 echo "PSK: ${PSK}"
 [[ -n "$V4" ]] && echo "客户端 server 可填: ${V4}:${PORT}"
 [[ -n "$V6" ]] && echo "客户端 server 可填: [${V6}]:${PORT}"

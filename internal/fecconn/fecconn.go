@@ -80,10 +80,49 @@ type Conn struct {
 
 // Wrap 包装一个 UDP socket。两端必须同时启用。
 func Wrap(pc net.PacketConn) *Conn {
+	return wrap(pc, nil)
+}
+
+// DemuxPacket 是统一 UDP 分发器交给 FEC 层的已接收包。
+type DemuxPacket struct {
+	B    []byte
+	Addr net.Addr
+}
+
+// NewDemux 创建由外部统一读取 socket 的 FEC PacketConn。
+// 数据按原始 net.Addr 隔离，普通 QUIC 不进入此队列。
+func NewDemux(pc net.PacketConn, demux <-chan DemuxPacket) *Conn {
 	c := &Conn{PacketConn: pc, peers: map[string]*peer{}, out: make(chan packet, 4096),
 		done: make(chan struct{}), dchange: make(chan struct{})}
-	go c.readLoop()
+	go c.demuxLoop(demux)
 	return c
+}
+
+// HeaderLen 返回 FEC 头长，供同端口协议识别。
+func HeaderLen() int { return hdr }
+
+// ValidType 判断首字节是否为 FEC 线格式。QUIC 首字节不会取 1/2/3。
+func ValidType(b byte) bool { return b >= tData && b <= tReport }
+
+// wrap 的 demux 非空时，由 ListenAuto 统一读取 socket 并分发；
+// 否则自己读取 socket。同一 peer 的普通 QUIC 与 FEC 状态完全隔离。
+func wrap(pc net.PacketConn, demux <-chan DemuxPacket) *Conn {
+	c := &Conn{PacketConn: pc, peers: map[string]*peer{}, out: make(chan packet, 4096),
+		done: make(chan struct{}), dchange: make(chan struct{})}
+	if demux == nil {
+		go c.readLoop()
+	} else {
+		go c.demuxLoop(demux)
+	}
+	return c
+}
+
+func (c *Conn) demuxLoop(ch <-chan DemuxPacket) {
+	for p := range ch {
+		c.mu.Lock()
+		c.handle(c.peer(p.Addr), p.B)
+		c.mu.Unlock()
+	}
 }
 
 func (c *Conn) peer(a net.Addr) *peer {
@@ -222,7 +261,9 @@ func (c *Conn) handle(p *peer, b []byte) {
 		}
 		return
 	}
-	if (typ == tData && idx >= K) || (typ == tParity && (k < 1 || k > K || m < 1 || m > maxM || idx < k || idx >= k+m)) {
+	if (typ == tReport && (idx != 0 || k != 0 || m != 0 || dseq != 0)) ||
+		(typ == tData && (idx >= K || k != 0 || m != 0)) ||
+		(typ == tParity && (k < 1 || k > K || m < 1 || m > maxM || idx < k || idx >= k+m)) {
 		return
 	}
 	g := p.groups[gid]

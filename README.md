@@ -28,6 +28,9 @@ xu server (UDP 4433, IPv4/IPv6 双栈)
   pacing 仍由 BBR 控制防重传风暴）。早上线路好自动跑快，晚高峰丢包重自动补偿，
   无需人工声明带宽
 - 可选 `bbr` / `brutal`（Hysteria 同款定速，需声明带宽）/ `cubic`
+- **自动传输协商 `transport: auto`（v0.7 默认）**：ALPN 双端能力协商，同 UDP 端口
+  同时接受 QUIC/UDPFEC；按双向增量丢包与 RTT 自动升级 FEC、线路恢复后降回 QUIC。
+  新通道完成 TLS+PSK 认证并通过旧通道确认后才切换；旧服务端自动保持 QUIC
 - 大流控窗口（32MB/64MB）适配高 BDP 长肥管道
 - IPv4/IPv6 双栈，SOCKS5 入口，systemd 常驻，FlClash/Clash 系一键接入
 
@@ -64,8 +67,9 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ZhMim99/Xu/main/install.sh)
 
 自动完成：检测架构 → 查询最新版本 → 下载（直连失败自动切加速镜像）→ SHA256 校验 →
 安装 → 随机 PSK → systemd 常驻自启 → 放行本机防火墙 → 打印 PSK 与客户端配置。
+**默认 `cc: auto` + `transport: auto`**，新服务器无需预先判断该开 QUIC 还是 FEC。
 
-可选环境变量：`XU_PORT=4433 XU_CC=auto XU_VER=v0.3.0 XU_MIRROR=1`，例如：
+可选环境变量：`XU_PORT=4433 XU_CC=auto XU_TRANSPORT=auto XU_VER=v0.7.0 XU_MIRROR=1`，例如：
 
 ```bash
 XU_PORT=8443 bash <(wget -qO- https://raw.githubusercontent.com/ZhMim99/Xu/main/install.sh)
@@ -160,6 +164,22 @@ configs/             配置模板 + Clash 覆写脚本
 scripts/             一键部署 / 远程安装
 ```
 
+## 自动 QUIC / FEC（v0.7，`transport: auto`）
+
+服务端在同一 UDP 端口运行两个独立 QUIC Transport：普通 QUIC 与 QUIC-over-UDPFEC。
+客户端通过 TLS ALPN `xu-auto` 确认服务端能力，首条会话始终从 QUIC 开始；旧 ALPN `xu`
+服务端保持 QUIC，不会因为两端各自猜模式而断线。
+
+- 每 2 秒通过已认证、加密的 QUIC 控制流交换双方累计统计，客户端使用窗口增量判断；
+- 低流量时每方向约 20 个 32 字节 QUIC DATAGRAM/秒用于轻量测量；
+- 任一方向各窗口丢包 ≥2%，累计连续 10 秒（且有足够发包/丢包样本）才升级 FEC；
+- 连续 60 秒丢包 ≤0.8% 才降回 QUIC；成功/失败切换后至少退避 2 分钟；
+- 新通道先完成 QUIC/TLS/PSK，再经旧通道发送明确确认；失败保持当前通道；
+- 已有直播流不主动关闭，新连接使用新通道；异常断线重连先回 QUIC 重新测量。
+
+手动 `transport: quic` 或 `udpfec` 仍可锁定模式；锁定时双端必须一致。
+新装建议两端都用 `auto`。升级时一键脚本保留原有 transport，已有固定配置不会被改写。
+
 ## FEC 前向纠错（v0.6，`transport: udpfec`）
 
 架构：FEC 放在 **QUIC 之下**（`internal/fecconn` 包装 `net.PacketConn`），
@@ -174,8 +194,9 @@ scripts/             一键部署 / 远程安装
 - 0-1% 丢包：无收益（开销 x1.05），请用默认 quic
 - 代价：20% 丢包时线上字节 x2.08
 
-注意：`udpfec` 服务端只接受 `udpfec` 客户端，**建议另开端口测试**；
-FEC 层无认证（数据安全由内层 QUIC 保证），公网长期使用前需补丢包报告认证。
+注意：手动锁定的 `udpfec` 服务端只接受 `udpfec` 客户端；`auto` 服务端同端口兼容两者。
+FEC 层的包修复与丢包报告本身未认证，数据机密性/完整性由内层 QUIC 保证；
+自动模式的控制报告在加密认证 QUIC 流内，但伪造 UDP 丢包报告仍可能干扰冗余计算。
 Linux 真机对比：`sudo tools/netem-bench.sh ./xu`（netns + netem）。
 旧 `transport: fec`（DATAGRAM 手写可靠层）已废弃：k=1 实为复制发包、
 组号撞车、尾部丢包挂住等设计缺陷，勿用。
@@ -188,6 +209,7 @@ Linux 真机对比：`sudo tools/netem-bench.sh ./xu`（netns + netem）。
 - [ ] UDP associate 转发
 - [x] v0.4-0.5 FEC 初版（已废弃，设计缺陷）
 - [x] v0.6 FEC 重构为 QUIC 下层 PacketConn（transport: udpfec，20% 丢包 3.9x）
+- [x] v0.7 transport:auto 双端协商、同端口双协议、丢包驱动升降级与安全回退
 - [ ] HTTP CONNECT 入口、真证书/ACME、0-RTT
 - [ ] FakeTCP/KCP 降级通道（UDP 被封锁场景）
 
@@ -195,8 +217,15 @@ Linux 真机对比：`sudo tools/netem-bench.sh ./xu`（netns + netem）。
 
 - PSK 只存于配置文件（服务端 600 权限）或环境变量 `XU_PSK`
 - 自签证书 + `insecure: true` 为起步配置；生产建议域名 + ACME 真证书
-- 本项目为原创实现，未复制 AGPL 代码；依赖库许可见 go.mod
+- 本项目当前为原创实现，未复制 AGPL 或 PolyForm 代码；依赖库许可见 go.mod
+
+## tsubasa 代码复用边界
+
+tsubasa 使用 **PolyForm Noncommercial License 1.0.0**，允许个人非商业使用、修改和再分发，
+但它是 source-available，不是 MIT/开源许可证。以后若直接移植其源码，移植部分及衍生代码
+必须保留该许可证、原 `NOTICE` 的 Required Notice，不能再将整个 Xu 简单标为 MIT；
+商业使用需另获作者授权。当前自动协商实现没有复制 tsubasa 源码，仅参考其机制。
 
 ## License
 
-MIT
+MIT（当前 Xu 自有代码；若以后引入其他许可证的模块，以相应模块声明为准）
